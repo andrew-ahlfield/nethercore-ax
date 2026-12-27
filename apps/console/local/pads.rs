@@ -247,8 +247,13 @@ impl<Id: Copy + Eq> Seats<Id> {
     }
 
     pub fn poll_pads(&mut self, ns: u64) -> Result<()> {
+        // Going full screen can take focus away for a moment right after the
+        // window opens. Keep the request to join until a focused poll uses it.
+        if !self.focused {
+            return Ok(());
+        }
         let join = std::mem::take(&mut self.join_pads);
-        if !self.focused || (!join && !self.pads.iter().any(Pad::joined)) {
+        if !join && !self.pads.iter().any(Pad::joined) {
             return Ok(());
         }
         if self.apartment.is_none() {

@@ -453,7 +453,6 @@ impl<Id: Copy + Eq> Seats<Id> {
                 for pad in &mut self.pads {
                     pad.forget();
                 }
-                self.join_pads = false;
                 self.push(ns, Event::FocusLost)?;
             } else {
                 self.push(ns, Event::FocusGained)?;

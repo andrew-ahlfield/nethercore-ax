@@ -1776,3 +1776,18 @@ fn four_players_lose_and_regain_only_their_own_controls() {
     s.pad_report(at(5), 1, fire).unwrap();
     assert_eq!(s.row(5).unwrap(), &[Sample::default(); 4]);
 }
+
+#[test]
+fn a_pad_request_survives_losing_focus_before_the_first_poll() {
+    let schema = ActionSchema::new(&[]).unwrap();
+    let mut seats = Seats::<u8>::local(&schema, 1, 0).unwrap();
+    let neutral = |layout: &Layout| layout.snapshot(false, |_| false);
+    seats.focus(0, true, neutral).unwrap();
+    // Full screen can take focus away and give it back before play polls pads.
+    seats.focus(1, false, neutral).unwrap();
+    seats.poll_pads(2).unwrap();
+    seats.focus(3, true, neutral).unwrap();
+    assert!(seats.join_pads);
+    seats.poll_pads(4).unwrap();
+    assert!(!seats.join_pads);
+}
