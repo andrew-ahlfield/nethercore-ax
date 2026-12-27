@@ -3,6 +3,7 @@ local state = {}
 return function(event, x, y, names, selected, setup, slots, message, windows, owner, waiting, owners, input, late, report, room)
     if event == 'playing' then return playing(x, y) end
     local rows = {n=0}
+    local lostFocus = false
     local function line(id, text, top)
         widgets.row(rows, id, text, 12, top, 456, 20, 468, 270)
         if id then rows[rows.n][6] = 0x182e45ff end
@@ -416,6 +417,21 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         line('remove_game', if owned then 'Delete game' else 'Forget game', 180)
         rows[rows.n][6] = 0x612835ff
     else
+        -- A library check can move a game or remove the paging controls.
+        -- Never apply an in-flight click or Enter to their replacement.
+        local previous = state.checking
+        if previous then
+            local paging = state.focus == 'next_games' or state.focus == 'prev_games'
+            lostFocus = (paging and room.total <= 6) or previous[state.focus] ~= room.builds[state.focus]
+        end
+        if event ~= 'paint' then
+            state.checking = if room.checking then room.builds else nil
+            if previous and previous[state.capture] ~= room.builds[state.capture] then state.capture = nil end
+            if lostFocus then
+                state.focus = 'open'
+                if event == 'Enter' then return nil end
+            end
+        end
         local unavail = room.unavailable or 0
         if room.total > 6 then
             widgets.row(rows, 'prev_games', 'Previous', 12, 12, 112, 20, 468, 270)
@@ -424,9 +440,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         else
             line(nil, if invited then 'Join as Console '..(owner+1)..' - Local cartridges' else 'My games', 12)
             if not invited and #names == 0 then
-                if room.checking then
-                    line(nil, 'Checking saved games...', 86)
-                elseif unavail > 0 then
+                if unavail > 0 then
                     line(nil, 'No playable games.', 86)
                     line(nil, 'Open Fix or remove to review unavailable files.', 112)
                 else
@@ -465,11 +479,13 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
     if message ~= '' then line(nil, message, 225) end
     if room.libraryWarning then
         line(nil, room.libraryWarning, 246)
+    elseif room.checking and not selected and not room.mode and not state.remove then
+        line(nil, 'Checking saved games...  You can choose one now.', 246)
     elseif windows then
         line(nil, if waiting and not room.mode then 'Enter / Esc Cancel' else 'Up / Down   Enter Select   Esc Back', 246)
     end
     if event == 'paint' then
-        local focus = widgets.resolve(rows, state)
+        local focus = widgets.resolve(rows, if lostFocus then {focus='open'} else state)
         if focus then rows[focus][6] = 0x154283ff end
         return nil, rows
     end

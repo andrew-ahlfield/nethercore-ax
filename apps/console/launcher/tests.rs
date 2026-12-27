@@ -511,16 +511,15 @@ fn local_library_tracks_reexports_and_never_removes_the_original() {
     assert_eq!(fs::read(&duplicate).unwrap(), b.bytes());
 }
 
-fn inspect_library(menu: &mut Launcher<'_>) {
+fn inspect_library(menu: &mut Launcher<'_>, pending: impl FnOnce(&mut Launcher<'_>)) {
     let (wake, events) = std::sync::mpsc::channel();
-    menu.check_library(move || {
-        let _ = wake.send(());
-    });
-    while menu.checks.is_some() {
+    menu.check_library(move || wake.send(()).unwrap());
+    pending(menu);
+    if menu.checks.is_some() {
         events
             .recv_timeout(std::time::Duration::from_secs(10))
             .unwrap();
-        menu.poll_library();
+        assert!(menu.poll_library() && menu.checks.is_none());
     }
 }
 
@@ -545,7 +544,7 @@ fn unavailable_files_are_repairable_outside_the_playable_list() {
     let reopen = || {
         let mut app = Launcher::new(&budget).unwrap();
         app.open_library(dir.path());
-        inspect_library(&mut app);
+        inspect_library(&mut app, |_| {});
         app
     };
     drop(app);
@@ -679,7 +678,55 @@ fn same_named_downloads_are_distinct_across_pages() {
     drop(busy);
     menu.open_library(dir.path());
     assert!(!menu.shows("could not be read") && menu.recent.len() == 7);
-    inspect_library(&mut menu);
+
+    // An unavailable game ahead of a pressed row must not redirect the click to
+    // the next build. All seven rows are usable before the one worker reply.
+    let busy = File::options()
+        .read(true)
+        .share_mode(0)
+        .open(&first.path)
+        .unwrap();
+    let row = menu.button("2").unwrap();
+    let point = [
+        row.get::<f64>(1).unwrap() + 5.,
+        row.get::<f64>(2).unwrap() + 5.,
+    ];
+    inspect_library(&mut menu, |menu| {
+        assert!(menu.shows("Checking saved games") && menu.listing().count() == 7);
+        menu.action("down", point, |_| unreachable!()).unwrap();
+    });
+    assert_eq!(menu.listing().count(), 6);
+    menu.action("up", point, |_| unreachable!()).unwrap();
+    assert!(menu.selected.is_none());
+
+    // Both paging buttons disappear when seven entries become six. An
+    // invited guest has a game as the last fallback row. Enter must not open it.
+    menu.owner = 1;
+    for steps in 1..=2 {
+        menu.open_library(dir.path());
+        menu.dispatch("reset", [-1.; 2]).unwrap();
+        let highlight = menu.button("open").unwrap().get::<u32>(6).unwrap();
+        inspect_library(&mut menu, |menu| {
+            for _ in 0..steps {
+                menu.dispatch("Up", [-1.; 2]).unwrap();
+            }
+            let id = if steps == 1 {
+                "next_games"
+            } else {
+                "prev_games"
+            };
+            assert_eq!(menu.button(id).unwrap().get::<u32>(6).unwrap(), highlight);
+        });
+        assert_eq!(
+            menu.button("open").unwrap().get::<u32>(6).unwrap(),
+            highlight
+        );
+        assert!(menu.dispatch("Enter", [-1.; 2]).unwrap().0.is_nil());
+    }
+    menu.owner = 0;
+    drop(busy);
+    menu.open_library(dir.path());
+    inspect_library(&mut menu, |_| {});
     for game in [&first, &last] {
         if game.digest == last.digest {
             menu.click("next_games", None);
@@ -696,7 +743,7 @@ fn same_named_downloads_are_distinct_across_pages() {
     fs::copy(&first.path, &last.path).unwrap();
     menu = Launcher::new(&budget).unwrap();
     menu.open_library(dir.path());
-    inspect_library(&mut menu);
+    inspect_library(&mut menu, |_| {});
     assert!(menu.button("next_games").is_none() && menu.shows("Fix or remove (1)"));
     menu.click("manage", None);
     assert!(menu.dispatch("Paste", [-1.; 2]).unwrap().0.is_nil());
@@ -1409,6 +1456,7 @@ fn retry_before_publication() {
             (false, "Check the cartridge and session.")
         );
         click(&mut menu, "session", Some(session));
+        assert!(menu.inspection.is_some());
         fs::write(&cart, changed.bytes()).unwrap();
         assert_eq!(
             click(&mut menu, start, None),
@@ -1446,7 +1494,7 @@ fn retry_before_publication() {
         fs::write(&recording, [0; 2 * crate::Sample::BYTE_LEN]).unwrap();
         click(&mut menu, start, None);
         assert!(menu.waiting && menu.pending.is_some() && (menu.owner != 0) == invited);
-        assert!(budgets.usage(Pool::Temporary).live > 0 && menu.slot.installed().is_none());
+        assert!(budgets.usage(Pool::Temporary).live > 0 && menu.inspection.is_none());
         fs::remove_file(&recording).unwrap();
         fs::write(&cart, changed.bytes()).unwrap();
         menu.cancel("");
@@ -1475,7 +1523,7 @@ fn retry_before_publication() {
             menu.start().err(),
             Some("Cartridge changed. Open it again.")
         );
-        assert!(menu.slot.installed().is_none());
+        assert!(menu.inspection.is_none());
         fs::write(&cart, &original).unwrap();
         assert_eq!(menu.start().unwrap().0.frame(), 0);
         menu.back("");
