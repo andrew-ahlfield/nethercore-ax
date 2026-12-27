@@ -112,6 +112,7 @@ pub struct Seats<Id = DeviceId> {
     ready: bool,
     pads_unavailable: bool,
     reset: bool,
+    pause: bool,
     samplers: Box<[ActionSampler]>,
     // Physical keyboard, mouse and pad bindings stay put. Only the destination
     // of a newly sampled row changes, never the order of recorded player slots.
@@ -258,6 +259,7 @@ impl<Id: Copy + Eq> Seats<Id> {
             ready: false,
             pads_unavailable: false,
             reset: false,
+            pause: false,
             focused: false,
             inside: false,
             pointer: pointer::Pointer::default(),
@@ -308,10 +310,15 @@ impl<Id: Copy + Eq> Seats<Id> {
         self.menu = true;
     }
     pub fn menu_hint(&self) -> &'static str {
-        if self.layout.keyboard(KeyCode::F1).is_some() {
-            "Ctrl+F1 Help & controls"
-        } else {
-            "F1 Help & controls"
+        let pad = self.pads.iter().any(pads::Pad::joined);
+        let ctrl = self.layout.keyboard(KeyCode::F1).is_some();
+        match (pad, self.layout.uses_pad(pads::MENU), ctrl) {
+            (true, true, true) => "Start+Select or Ctrl+F1  Menu",
+            (true, true, false) => "Start+Select or F1  Menu",
+            (true, false, true) => "Start or Ctrl+F1  Menu",
+            (true, false, false) => "Start or F1  Menu",
+            (false, _, true) => "Ctrl+F1  Menu",
+            (false, _, false) => "F1  Menu",
         }
     }
 
@@ -319,10 +326,14 @@ impl<Id: Copy + Eq> Seats<Id> {
     pub fn results_hint(&self, online: bool) -> &'static str {
         if online {
             "Esc Leave match"
-        } else if self.layout.uses_pad(pads::VIEW) {
-            "F5 Rematch    Esc Quit"
+        } else if self.pads.iter().any(pads::Pad::joined) && !self.layout.uses_pad(pads::VIEW) {
+            if self.layout.uses_pad(pads::MENU) {
+                "Select Rematch"
+            } else {
+                "Select Rematch    Start Menu"
+            }
         } else {
-            "F5 or Select Rematch    Esc Quit"
+            self.menu_hint()
         }
     }
 

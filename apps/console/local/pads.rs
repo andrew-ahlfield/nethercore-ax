@@ -34,6 +34,8 @@ const BUTTONS: [Key; 14] = [
 
 // Position of View (Select on many pads) in BUTTONS and the saved profile.
 pub(super) const VIEW: u8 = 13;
+/// Menu, which most pads label Start.
+pub(super) const MENU: u8 = 12;
 
 pub(super) fn button(i: usize) -> Option<(u16, &'static str)> {
     let code = match i {
@@ -142,22 +144,35 @@ impl ButtonCapture {
         reading
     }
 
-    /// The results screen also takes the left stick, and View for a rematch.
-    pub(crate) fn results(&mut self, number: u32) -> Option<&'static str> {
+    /// Menus over a game also take the left stick. View asks for a rematch and
+    /// Menu closes the pause menu.
+    pub(crate) fn menu(&mut self, number: u32) -> Option<&'static str> {
         let reading = self.reading(number)?;
         self.choose(reading)
     }
 
     fn choose(&mut self, reading: GamepadReading) -> Option<&'static str> {
-        let y = reading.LeftThumbstickY;
-        if y.abs() < 0.3 {
+        let (x, y) = (reading.LeftThumbstickX, reading.LeftThumbstickY);
+        let push = x.abs().max(y.abs());
+        if push < 0.3 {
             self.centered = true;
-        } else if y.abs() > 0.6 && std::mem::take(&mut self.centered) {
-            return Some(if y > 0. { "Up" } else { "Down" });
+        } else if push > 0.6 && std::mem::take(&mut self.centered) {
+            return Some(match (x.abs() > y.abs(), x > 0., y > 0.) {
+                (true, true, _) => "Right",
+                (true, false, _) => "Left",
+                (false, _, true) => "Up",
+                (false, _, false) => "Down",
+            });
         }
         let i = self.read(reading)?;
         let action = self.navigate(i);
-        if i == VIEW { Some("Rematch") } else { action }
+        match (i, BUTTONS.get(usize::from(i))) {
+            (VIEW, _) => Some("Rematch"),
+            (MENU, _) => Some("Menu"),
+            (_, Some(&Key::DPadLeft)) => Some("Left"),
+            (_, Some(&Key::DPadRight)) => Some("Right"),
+            _ => action,
+        }
     }
 
     pub(crate) fn connected(&self) -> bool {
@@ -247,6 +262,10 @@ fn results_take_the_stick_and_view_after_neutral() {
     assert_eq!(read(Key::A, 0.), Some("Enter"));
     assert_eq!(read(Key(0), 0.), None);
     assert_eq!(read(Key::View, 0.), Some("Rematch"));
+    assert_eq!(read(Key(0), 0.), None);
+    assert_eq!(read(Key::Menu, 0.), Some("Menu"));
+    assert_eq!(read(Key(0), 0.), None);
+    assert_eq!(read(Key::DPadLeft, 0.), Some("Left"));
 }
 
 impl Drop for Apartment {
@@ -293,6 +312,12 @@ impl<Id: Copy + Eq> Seats<Id> {
                 _ => {}
             }
         }
+        // Menu pauses unless a player bound it. Menu and View together always do.
+        let pauses = |buttons: Key| {
+            let menu = buttons.contains(Key::Menu);
+            menu && (!self.layout.uses_pad(MENU) || buttons.contains(Key::View))
+        };
+        self.pause |= previous.is_some_and(|old| !pauses(old.buttons)) && pauses(now.buttons);
         if previous.is_none_or(|old| old.axes != now.axes) {
             self.push(ns, Event::Pad(device, now.axes))?;
         }
@@ -302,6 +327,11 @@ impl<Id: Copy + Eq> Seats<Id> {
     /// Take a fresh Select press that no player has bound to the game.
     pub fn take_reset(&mut self) -> bool {
         std::mem::take(&mut self.reset)
+    }
+
+    /// Take a fresh press that opens the pause menu.
+    pub fn take_pause(&mut self) -> bool {
+        std::mem::take(&mut self.pause)
     }
 
     pub fn poll_pads(&mut self, ns: u64) -> Result<()> {

@@ -2645,6 +2645,9 @@ impl PeerDisplay {
 const RESULTS_DELAY: i32 = crate::TICK_HZ as i32 * 3 / 2;
 
 struct Host<'a> {
+    // When a menu stopped a local match.
+    #[cfg(desktop)]
+    paused: Option<Instant>,
     preview: Option<(&'a mut super::Game, &'a [Option<u8>])>,
     #[cfg(desktop)]
     offline: Option<offline::Offline<'a>>,
@@ -2699,6 +2702,8 @@ impl<'a> Host<'a> {
             #[cfg(desktop)]
             display: PeerDisplay::default(),
             active: None,
+            #[cfg(desktop)]
+            paused: None,
             failure: None,
             resized: false,
             deadline: Instant::now() + Duration::from_secs(20),
@@ -2986,6 +2991,10 @@ impl<'a> Host<'a> {
             window.request_redraw();
             return Ok(());
         }
+        if let Some(paused) = self.paused.take() {
+            // The game clock skips the pause.
+            *origin += paused.elapsed();
+        }
         match menu.take_choice() {
             Some(Leave::Rematch) => {
                 if let Some(offline) = &mut self.offline {
@@ -2994,7 +3003,7 @@ impl<'a> Host<'a> {
                 events.exit();
                 return Ok(());
             }
-            Some(Leave::Quit) => {
+            Some(Leave::Quit | Leave::Launcher) => {
                 events.exit();
                 return Ok(());
             }
@@ -3014,6 +3023,38 @@ impl<'a> Host<'a> {
             }
         }
         window.request_redraw();
+        Ok(())
+    }
+
+    // Open the pause menu. A local match stops until it closes.
+    #[cfg(desktop)]
+    fn open_menu(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        let Some((_, _, scene)) = &mut self.active else {
+            return Ok(());
+        };
+        let (Some(menu), Some((origin, seats))) = (&mut scene.menu, &mut self.local) else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        seats.open_menu(now.duration_since(*origin).as_nanos() as u64)?;
+        menu.open(seats, self.peer.as_ref().map(|p| p.slots), scene.art)?;
+        self.paused = menu.pauses().then_some(now);
+        self.menu_changed(events)
+    }
+
+    // A pad asked for the pause menu while the game had its input.
+    #[cfg(desktop)]
+    fn pad_pause(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        let asked = self
+            .local
+            .as_mut()
+            .is_some_and(|(_, seats)| seats.take_pause());
+        let ready = self.active.as_ref().is_some_and(|(_, _, scene)| {
+            scene.prompt.is_none() && scene.menu.as_ref().is_some_and(|menu| !menu.active())
+        });
+        if asked && ready {
+            self.open_menu(events)?;
+        }
         Ok(())
     }
 
@@ -3070,7 +3111,7 @@ impl<'a> Host<'a> {
         };
         if scene.prompt.is_none()
             && let Some(menu) = &mut scene.menu
-            && let Some((origin, seats)) = &mut self.local
+            && let Some((_, seats)) = &self.local
         {
             let active = menu.active();
             use winit::keyboard::KeyCode;
@@ -3088,19 +3129,14 @@ impl<'a> Host<'a> {
                 _ => false,
             };
             if active || open {
-                let now = origin.elapsed().as_nanos() as u64;
                 if open {
-                    seats.open_menu(now)?;
-                    menu.open(seats, self.peer.as_ref().map(|p| p.slots), scene.art)?;
-                }
-                if open
-                    || menu.event(
-                        event,
-                        window.has_focus(),
-                        window.inner_size().into(),
-                        scene.art,
-                    )?
-                {
+                    self.open_menu(events)?;
+                } else if menu.event(
+                    event,
+                    window.has_focus(),
+                    window.inner_size().into(),
+                    scene.art,
+                )? {
                     self.menu_changed(events)?;
                 }
                 if matches!(
@@ -3212,7 +3248,13 @@ impl<'a> Host<'a> {
             return Err(unsupported("surface_size"));
         }
         match event {
-            WindowEvent::CloseRequested => events.exit(),
+            WindowEvent::CloseRequested => {
+                #[cfg(desktop)]
+                if let Some(menu) = &scene.menu {
+                    menu.close_window();
+                }
+                events.exit()
+            }
             WindowEvent::Resized(s) if drawable => {
                 native.reconfigure = true;
                 // Acknowledge a current, changed client size. Initial and
@@ -3338,7 +3380,8 @@ impl ApplicationHandler for Host<'_> {
                 .peer
                 .as_ref()
                 .is_none_or(|peer| peer.samples.is_empty())
-            && let Err(e) = seats.device(origin.elapsed().as_nanos() as u64, id, event)
+            && let now = self.paused.unwrap_or_else(Instant::now)
+            && let Err(e) = seats.device(now.duration_since(*origin).as_nanos() as u64, id, event)
         {
             self.failure = Some(e);
             events.exit();
@@ -3369,6 +3412,7 @@ impl ApplicationHandler for Host<'_> {
         if !events.exiting() {
             let polled = self
                 .offer_results(events)
+                .and_then(|()| self.pad_pause(events))
                 .and_then(|()| self.poll_menu(events));
             if let Err(e) = polled {
                 self.failure = Some(e);
@@ -3384,6 +3428,14 @@ impl ApplicationHandler for Host<'_> {
                 self.failure = Some(e);
                 events.exit();
             }
+            return;
+        }
+        #[cfg(desktop)]
+        if self.paused.is_some() {
+            // Pads have no events. Read them often enough to feel immediate.
+            events.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(8),
+            ));
             return;
         }
         #[cfg(desktop)]

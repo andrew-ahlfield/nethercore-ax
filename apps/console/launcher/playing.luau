@@ -1,12 +1,14 @@
--- System owns this state while Game keeps running. Use the launcher editor
--- with the actual local seat order and no invitation or assignment actions.
+-- A local match pauses while this is open. An online match keeps running. Use the
+-- launcher editor with the actual local seat order and no invitation or
+-- assignment actions.
 local s
 return function(event, p)
     if p.results then return results(event, p) end
     if event == 'open' then
-        s = {focus='controls'}
+        s = {focus='resume'}
         return
     end
+    local state = if p.online then 'Match continues' else 'Paused'
     local rows = {n=0}
     widgets.row(rows, nil, '', 0, 0, 480, 270, 480, 270)
     local function line(id, text, top, x, w, group)
@@ -21,7 +23,7 @@ return function(event, p)
             elseif p.bindings.handoff then
                 line(nil, 'Editing saved controls. F2 lent right mouse to P'..p.bindings.mouse, 225)
             end
-            line(nil, if p.bindings.listening then 'Match continues    Esc Cancel' else 'Match continues    Up / Down   Enter Select   Esc Back', 246)
+            line(nil, if p.bindings.listening then state..'    Esc Cancel' else state..'    Up / Down   Enter Select   Esc Back', 246)
             return nil, rows
         end
         if request == 'return' then
@@ -47,7 +49,7 @@ return function(event, p)
             line(id..'Up', 'Raise   +10%', y+21, 168, 144, id)
             line(id..'Mute', if muted then 'Unmute' else 'Mute', y+21, 324, 144, id)
         end
-        line(nil, 'Sound    Match continues    Local input off', 4)
+        line(nil, 'Sound    '..state, 4)
         channel('music', 'Music', 30)
         channel('sfx', 'SFX', 82)
         line('master', if sound.muted then 'All sound muted    F9 Unmute' else 'F9 Mute all sound', 134)
@@ -86,29 +88,55 @@ return function(event, p)
         end
         return {binding='levels', levels=sound}
     end
-    local g = p.bindings
-    local function key(n)
-        return (if g['f'..n] then 'Ctrl+' else '')..'F'..n
+    if s.help then
+        local g = p.bindings
+        local function key(n)
+            return (if g['f'..n] then 'Ctrl+' else '')..'F'..n
+        end
+        local lines = {
+            key(1)..' Menu    '..key(3)..(if p.online then ' Connection details' else ' Monitor')..'    '..key(4)..' Copy',
+            if g.f1 or g.f3 or g.f4 then 'Ctrl shown when the game uses the key alone.' else 'Start Menu. If the game uses it, Start+Select.',
+            'F8 Reconnect gamepads',
+            (if p.sound then 'F9 Sound    ' else '')..'F10 Canvas scale    F11 Fullscreen',
+            if p.online then 'Esc Disconnect' else 'F5 Restart (pad Select after a result)    Esc Launcher',
+            'Ctrl+F8 Free grabbed mouse    Click or F8 to resume',
+        }
+        if g.transfer then lines[#lines+1] = 'F2 Pass right mouse (now P'..g.mouse..')' end
+        line(nil, 'Shortcuts during play    '..state, 4)
+        for i = 1, #lines do line(nil, lines[i], 12+i*22) end
+        line('back', 'Back', 208)
+        line(nil, 'Enter Select   Esc Back', 234)
+        if event == 'paint' then
+            rows[widgets.resolve(rows, s)][6] = 0x154283ff
+            return nil, rows
+        end
+        if event == 'Escape' or widgets.update(rows, s, event, p.x, p.y) then s = {focus='help'} end
+        return
     end
-    line(nil, 'Console    '..(if p.online then 'Online' else 'Local')..' match continues    Local input off', 4)
-    line('controls', 'Controls    View or change player bindings', 29)
-    local sound = p.sound
-    if sound then line('sound', 'Sound    Music, SFX and master mute', 50) end
-    local shift = if sound then 21 else 0
-    line(nil, key(1)..' Help  '..key(3)..' Monitor  '..key(4)..' Copy if visible', 55 + shift)
-    line(nil, if g.f1 or g.f3 or g.f4 then 'Ctrl shown when the game uses the key alone.' else 'In play    F8 reconnect devices', 76 + shift)
-    line(nil, (if sound then 'F9 Sound    ' else '')..'F10 Canvas scale    F11 Fullscreen', 97 + shift)
-    line(nil, if p.online then 'Esc Disconnect    '..key(3)..' Connection details' else 'F5 Reset (pad Select after a result)    Esc Launcher', 118 + shift)
-    line(nil, 'Ctrl+F8 Free grabbed mouse    Click or F8 to resume', 139 + shift)
-    local extra = if g.f1 or g.f3 or g.f4 then 'F8 Reconnect    ' else ''
-    if g.transfer then extra ..= 'F2 Pass right mouse (now P'..g.mouse..')' end
-    if extra ~= '' then line(nil, extra, 160 + shift) end
-    line('resume', 'Resume play', if sound and extra ~= '' then 206 else 195)
-    line(nil, p.warning or 'Up / Down   Enter Select   Esc Resume', 231)
-    if event == 'paint' then
-        rows[widgets.resolve(rows, s)][6] = 0x154283ff
-        return nil, rows
+    local choices = {{'resume', 'Resume'}}
+    local function add(id, label) choices[#choices+1] = {id, label} end
+    if not p.online then add('rematch', 'Restart') end
+    add('controls', 'Controls')
+    if p.sound then add('sound', 'Sound') end
+    add('help', 'Shortcuts')
+    if p.online then
+        add('quit', 'Leave match')
+    elseif p.exits then
+        add('launcher', 'AX launcher')
+        add('quit', 'Quit')
+    else
+        add('quit', 'Quit to My games')
     end
+    local note = if p.online or p.warning then 12 else 0
+    rows.n = 0
+    local y = card.open(rows, if p.online then 'Menu' else 'Paused', 40 + #choices*24 + note + 22)
+    y = card.buttons(rows, choices, y)
+    if note > 0 then
+        card.center(rows, p.warning or 'The match continues.', y, card.dim, 8, 0, 480)
+        y += note
+    end
+    card.center(rows, 'A / Enter Select    B / Esc Resume', y+3, card.dim)
+    if event == 'paint' then return card.paint(rows, s) end
     local id = if event == 'Escape' then 'resume' else widgets.update(rows, s, event, p.x, p.y)
     if id == 'controls' then
         s = {playing=true, guide=if p.online then 'peer' else 'local'}
@@ -118,5 +146,10 @@ return function(event, p)
         s = {sound=true, focus='musicDown', group='music'}
         return
     end
+    if id == 'help' then
+        s = {help=true, focus='back'}
+        return
+    end
     if id == 'resume' then return {binding='close'} end
+    if id then return {binding=id} end
 end

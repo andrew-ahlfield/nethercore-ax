@@ -25,11 +25,12 @@ use winit::{
 // Players are still pressing buttons when a match ends. Ignore them briefly.
 const RESULTS_LOCK: Duration = Duration::from_millis(500);
 
-/// How the player left the results screen.
+/// How the player left the results screen or the pause menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Choice {
     Stay,
     Rematch,
+    Launcher,
     Quit,
 }
 
@@ -45,7 +46,6 @@ struct Results {
     title: String,
     scores: Vec<Score>,
     opened: Instant,
-    pads: [crate::local::ButtonCapture; ax_core::input::GAMEPADS],
 }
 
 impl Results {
@@ -99,14 +99,12 @@ impl Results {
             title,
             scores,
             opened: Instant::now(),
-            pads: Default::default(),
         }
     }
 
-    fn view(&self, lua: &mlua::Lua, exits: bool) -> mlua::Result<Table> {
+    fn view(&self, lua: &mlua::Lua) -> mlua::Result<Table> {
         let data = lua.create_table()?;
         data.set("title", self.title.as_str())?;
-        data.set("exits", exits)?;
         let scores = lua.create_table()?;
         for score in &self.scores {
             let row = lua.create_table()?;
@@ -121,6 +119,8 @@ impl Results {
 }
 
 pub(crate) struct Playing {
+    // Any connected controller can use a menu, whoever it plays as.
+    pads: [crate::local::ButtonCapture; ax_core::input::GAMEPADS],
     results: Option<Results>,
     // A game can keep playing after its first result. Offer the screen once.
     offered: bool,
@@ -173,6 +173,7 @@ impl Launcher<'_> {
         let mut player = Player::new(controls, &self.video, digest);
         player.progress = progress.and_then(Progress::sink);
         player.live.menu = Some(Box::new(Playing {
+            pads: Default::default(),
             results: None,
             offered: false,
             choice: None,
@@ -226,6 +227,7 @@ impl Playing {
         self.players = seats.players(slots);
         self.shared = seats.shared_mouse();
         self.pointer = [-1.; 2];
+        self.pads = Default::default();
         self.message = "";
         self.bindings.guide = Some(Guide {
             library: self.library.clone(),
@@ -245,6 +247,17 @@ impl Playing {
         Ok(())
     }
 
+    /// Whether a local match waits for this menu. Its results screen does not
+    /// stop the game's own ending.
+    pub fn pauses(&self) -> bool {
+        self.active() && !self.online && self.results.is_none()
+    }
+
+    /// The player closed the window. Close the Console too if it opened this game.
+    pub fn close_window(&self) {
+        self.quit.set(self.exits);
+    }
+
     /// Whether this play has not shown its result yet.
     pub fn awaits_result(&self) -> bool {
         !self.offered && !self.active()
@@ -262,7 +275,7 @@ impl Playing {
         self.open(seats, slots, art)
     }
 
-    /// The choice that closed the results screen, once.
+    /// The choice that closed this menu, once.
     pub fn take_choice(&mut self) -> Option<Choice> {
         self.choice.take()
     }
@@ -291,8 +304,9 @@ impl Playing {
                     self.warning.as_ref().and_then(|w| w.get().copied()),
                 )?;
                 p.set("online", self.online)?;
+                p.set("exits", self.exits)?;
                 if let Some(results) = &self.results {
-                    p.set("results", results.view(lua, self.exits)?)?;
+                    p.set("results", results.view(lua)?)?;
                 }
                 if let Some(sound) = &self.sound
                     && let Some(levels) = sound.levels()
@@ -346,19 +360,25 @@ impl Playing {
     }
 
     pub fn poll(&mut self, seats: &Seats, art: &Artwork) -> Result<bool> {
-        if let Some(results) = &mut self.results {
-            // Any connected controller can answer, whoever it played as.
-            if results.opened.elapsed() < RESULTS_LOCK {
-                return Ok(false);
-            }
-            let mut pads = results.pads.iter_mut().zip(0..);
-            let Some(action) = pads.find_map(|(pad, i)| pad.results(i)) else {
-                return Ok(false);
-            };
-            self.action(action, [-1.; 2], art)?;
+        if let Some(results) = &self.results
+            && results.opened.elapsed() < RESULTS_LOCK
+        {
+            return Ok(false);
+        }
+        if self.poll_guide(seats) {
             return Ok(true);
         }
-        Ok(self.poll_guide(seats))
+        if self.bindings.listening() {
+            return Ok(false);
+        }
+        let mut pads = self.pads.iter_mut().zip(0..);
+        match pads.find_map(|(pad, i)| pad.menu(i)) {
+            Some("Menu") if self.results.is_none() => self.bindings.guide = None,
+            Some("Rematch") if self.results.is_none() => return Ok(false),
+            Some("Menu") | None => return Ok(false),
+            Some(action) => self.action(action, [-1.; 2], art)?,
+        }
+        Ok(true)
     }
 
     fn poll_guide(&mut self, seats: &Seats) -> bool {
@@ -369,6 +389,8 @@ impl Playing {
             && let Some(button) = seats.capture_pad(g.seat, &mut c.pad)
         {
             self.message = self.bindings.bind_button(Some(button));
+            // The new button is still held. Wait for its release.
+            self.pads = Default::default();
             return true;
         }
         let state = self.sound.as_ref().map(|sound| sound.status());
@@ -465,6 +487,7 @@ impl Playing {
         match op.as_str() {
             "rematch" => self.choose(Choice::Rematch),
             "quit" => self.choose(Choice::Quit),
+            "launcher" => self.choose(Choice::Launcher),
             "close" if self.results.is_some() => self.choose(Choice::Stay),
             "close" => self.bindings.guide = None,
             "show" => {
@@ -563,10 +586,17 @@ fn online_guide_follows_admitted_cartridge_and_real_local_order() {
             .sequence_values::<Table>()
             .any(|r| r.unwrap().get::<String>(5).unwrap().contains(text))
     };
+    let press = |p: &mut Playing, event| p.action(event, [-1.; 2], &art).unwrap();
+    assert!(shows(&panel, "Leave match") && !shows(&panel, "Restart") && !shows(&panel, "Sound"));
+    assert!(shows(&panel, "The match continues.") && !panel.pauses());
+    for key in ["Down", "Down", "Enter"] {
+        press(&mut panel, key);
+    }
     assert!(shows(&panel, "Esc Disconnect") && !shows(&panel, "F5") && !shows(&panel, "F9"));
     assert!(shows(&panel, "F3 Connection details"));
-    let press = |p: &mut Playing, event| p.action(event, [-1.; 2], &art).unwrap();
-    press(&mut panel, "Enter");
+    for key in ["Escape", "Up", "Enter"] {
+        press(&mut panel, key);
+    }
     assert!(shows(&panel, "Online controls    P4") && shows(&panel, "Jump the gap"));
     assert!(!shows(&panel, "Assign controllers"));
     press(&mut panel, "Enter");
@@ -581,14 +611,20 @@ fn online_guide_follows_admitted_cartridge_and_real_local_order() {
     for _ in 0..2 {
         press(&mut panel, "Escape")
     }
+    for key in ["Down", "Enter"] {
+        press(&mut panel, key)
+    }
     assert!(shows(&panel, "Ctrl+F1"));
-    for key in ["Enter", "Down", "Enter", "Enter"] {
+    for key in ["Escape", "Up", "Enter", "Down", "Enter", "Enter"] {
         press(&mut panel, key)
     }
     assert!(panel.bindings.listening());
     panel.bindings.bind_button(Control::keyboard(KeyCode::F3));
     for _ in 0..2 {
         press(&mut panel, "Escape")
+    }
+    for key in ["Down", "Enter"] {
+        press(&mut panel, key)
     }
     let rows = panel.dispatch("paint", [-1.; 2], &art).unwrap().1.unwrap();
     let line = rows
@@ -603,6 +639,7 @@ fn online_guide_follows_admitted_cartridge_and_real_local_order() {
     let label = line.get::<String>(5).unwrap();
     assert!(8 + label.len() * 8 <= line.get::<usize>(3).unwrap());
     press(&mut panel, "Escape");
+    press(&mut panel, "Escape");
     assert!(!panel.active());
     assert!(panel.profile().changed(1));
     assert_eq!(panel.profile(), &app.load_profile(&digest, &schema));
@@ -611,7 +648,7 @@ fn online_guide_follows_admitted_cartridge_and_real_local_order() {
     let sound = crate::audio::Playback::default();
     panel.attach_audio(sound.clone());
     panel.open(&seats, Some(&[2, 4]), &art).unwrap();
-    for key in ["Down", "Enter", "Left", "Left", "Right"] {
+    for key in ["Down", "Down", "Enter", "Left", "Left", "Right"] {
         press(&mut panel, key);
     }
     assert!(shows(&panel, "Music    90%"));
@@ -630,7 +667,7 @@ fn online_guide_follows_admitted_cartridge_and_real_local_order() {
     click(&mut panel, 40., 163.);
     assert!(shows(&panel, "Sound connecting"));
     press(&mut panel, "Escape");
-    assert!(panel.active() && shows(&panel, "Resume play"));
+    assert!(panel.active() && shows(&panel, "Resume"));
     press(&mut panel, "Escape");
     assert!(!panel.active());
 
@@ -749,6 +786,33 @@ fn results_offer_a_rematch_and_only_quit_a_game_opened_with_the_console() {
             assert_eq!(choose(&["Up", "Enter"]), Some(Choice::Quit));
         }
         // An online room and a game picked from the library stay open.
+        assert_eq!(app.leave(), startup && !online);
+        // The pause menu stops only a local match and offers the same exits.
+        panel.open(&seats, None, &art).unwrap();
+        assert_eq!(panel.pauses(), !online);
+        let shown = texts(&panel);
+        for (label, want) in [
+            ("Paused", !online),
+            ("Restart", !online),
+            ("AX launcher", startup && !online),
+            ("Quit", startup && !online),
+            ("Leave match", online),
+        ] {
+            assert_eq!(shown.contains(&label.into()), want, "{label}");
+        }
+        for (choice, steps) in [(Choice::Quit, 1), (Choice::Launcher, 2)] {
+            if choice == Choice::Launcher && (online || !startup) {
+                continue;
+            }
+            panel.open(&seats, None, &art).unwrap();
+            for _ in 0..steps {
+                panel.action("Up", [-1.; 2], &art).unwrap();
+            }
+            panel.action("Enter", [-1.; 2], &art).unwrap();
+            assert_eq!(panel.take_choice(), Some(choice));
+            assert_eq!(app.leave(), choice == Choice::Quit && startup && !online);
+        }
+        panel.close_window();
         assert_eq!(app.leave(), startup && !online);
     }
 }
