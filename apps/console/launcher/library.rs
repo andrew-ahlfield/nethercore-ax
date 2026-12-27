@@ -161,6 +161,15 @@ impl Library {
         })
     }
 
+    // An unreadable shortcut must not be treated as a missing one on write.
+    fn existing(&self, digest: [u8; 32]) -> io::Result<Option<Cartridge>> {
+        let item = self.find(digest);
+        if item.is_none() && self.path(&digest, "game").try_exists()? {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(item)
+    }
+
     fn record(&self, game: &Cartridge) -> io::Result<()> {
         let path = if game.downloaded {
             ""
@@ -188,13 +197,12 @@ impl Library {
         if played.downloaded {
             return Ok(None);
         }
-        let Some(saved) = self.find(played.digest) else {
+        let Some(saved) = self.existing(played.digest)? else {
             // Losing access to a record or its whole folder must not turn a
             // download into an external shortcut, even in the current menu.
-            if self.path(&played.digest, "game").try_exists()?
-                || entries
-                    .iter()
-                    .any(|g| g.downloaded && g.digest == played.digest)
+            if entries
+                .iter()
+                .any(|g| g.downloaded && g.digest == played.digest)
             {
                 return Err(io::ErrorKind::InvalidData.into());
             }
@@ -233,14 +241,22 @@ impl Library {
         game: &Cartridge,
         source: &Path,
         entries: &[Cartridge],
-    ) -> io::Result<()> {
-        self.record(game)?;
-        // Re-exporting over a local file supersedes that reference only.
-        for old in entries
-            .iter()
-            .filter(|p| p.path == source && p.digest != game.digest)
-        {
-            remove(&self.path(&old.digest, "game"))?;
+        preview: Option<&Cartridge>,
+    ) -> Result<()> {
+        const CHECK_OLDER: &str = "Game saved. Check older shortcuts.";
+        self.record(game).map_err(|_| NOT_SAVED)?;
+        // A preview may be showing in place of a shortcut. Recheck that
+        // shortcut and any earlier match against the current on-disk path:
+        // another Console may have saved the old build elsewhere.
+        for old in entries.iter().filter(|p| p.path == source).chain(preview) {
+            if old.digest != game.digest
+                && self
+                    .existing(old.digest)
+                    .map_err(|_| CHECK_OLDER)?
+                    .is_some_and(|current| !current.downloaded && current.path == source)
+            {
+                remove(&self.path(&old.digest, "game")).map_err(|_| CHECK_OLDER)?;
+            }
         }
         Ok(())
     }
@@ -421,7 +437,9 @@ impl Launcher<'_> {
 
     pub(super) fn remove_game(&mut self, index: usize) -> Result<()> {
         let item = self.recent.get(index).ok_or("Select a game.")?;
-        if let Some(lib) = &self.library {
+        if let Some(lib) = &self.library
+            && !self.is_preview(item)
+        {
             // A locked record must never leave a shortcut to a deleted ROM.
             remove(&lib.path(&item.digest, "game"))
                 .map_err(|_| "Cannot remove this library entry.")?;

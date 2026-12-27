@@ -208,11 +208,16 @@ struct Cartridge {
 }
 
 impl Cartridge {
-    fn library_label(&self, games: &[Self], managing: bool) -> String {
+    fn library_label(&self, games: &[Self], managing: bool, preview: bool) -> String {
         let label = self.label.trim();
+        let label = if preview {
+            format!("Preview - {label:.36}")
+        } else {
+            label.to_owned()
+        };
         if managing
             || games.iter().any(|other| {
-                other.digest != self.digest && other.label.trim().eq_ignore_ascii_case(label)
+                other.digest != self.digest && other.label.trim().eq_ignore_ascii_case(&label)
             })
         {
             let build = super::files::hex(&self.digest[..6]);
@@ -222,7 +227,7 @@ impl Cartridge {
                 format!("{label:.28}   Build {build}")
             }
         } else {
-            label.to_owned()
+            label
         }
     }
 }
@@ -250,6 +255,7 @@ pub struct Launcher<'a> {
     first: usize,
     viewport: [u32; 2],
     selected: Option<Cartridge>,
+    preview: Option<Cartridge>,
     digest: [u8; 32],
     setup: Option<(Context, Table)>,
     preset: Option<Preset>,
@@ -311,6 +317,7 @@ impl<'a> Launcher<'a> {
             first: 0,
             viewport: [480, 270],
             selected: None,
+            preview: None,
             digest: [0; 32],
             setup: None,
             preset: None,
@@ -402,6 +409,18 @@ impl<'a> Launcher<'a> {
         let mut seed = [0; 2];
         getrandom::getrandom(&mut seed).map_err(|_| "Cannot start a new game.")?;
         self.choose(None, u16::from_le_bytes(seed))
+    }
+    // Workshop owns the staged copy until Console exits. Remember any other
+    // game the player opens, even one with the same name or digest.
+    pub(super) fn select_startup(&mut self, path: PathBuf, standalone: bool) -> Result<()> {
+        self.select(path)?;
+        if !standalone {
+            self.preview = self.selected.clone();
+        }
+        Ok(())
+    }
+    fn is_preview(&self, game: &Cartridge) -> bool {
+        self.preview.as_ref().is_some_and(|p| p.path == game.path)
     }
     fn rom(&self) -> Option<&Rom<'a>> {
         self.inspection.as_ref().map(Selection::rom)
@@ -581,7 +600,7 @@ impl<'a> Launcher<'a> {
                     event,
                     x,
                     y,
-                    page.map(|p| p.library_label(&self.recent, self.managing))
+                    page.map(|p| p.library_label(&self.recent, self.managing, self.is_preview(p)))
                         .collect::<Vec<_>>(),
                     self.selected.as_ref().map(|p| p.label.as_str()),
                     self.setup.as_ref().map(|s| &s.1),
@@ -1159,11 +1178,17 @@ impl<'a> Launcher<'a> {
                         Some("Cannot repair saved copy. Check access and retry.");
                     return;
                 };
+                // A preview can repair an existing download. Otherwise
+                // replay the checked stage in this window only, even if a
+                // stale shortcut with the same digest is still being checked.
+                if saved.is_none() && self.is_preview(&selected) {
+                    self.remember(selected);
+                    return;
+                }
                 let item = saved.as_ref().unwrap_or(&selected);
                 self.library_warning = lib
-                    .remember(item, &selected.path, &self.recent)
-                    .is_err()
-                    .then_some(library::NOT_SAVED);
+                    .remember(item, &selected.path, &self.recent, self.preview.as_ref())
+                    .err();
                 if saved.is_some() {
                     self.recent.retain(|p| p.path != selected.path);
                 }
