@@ -44,7 +44,7 @@ fn playable_pickup_checks_the_seeded_target_even_when_scores_match() {
     c.put("plan.json", edge.to_string());
     c.invoke("edge", "4", &format!("{BOTH} --record plan.json"), 0);
 
-    session["params"]["spawn_distance"] = json!(1);
+    session["params"] = json!({"spawn_distance":1,"first_to":1});
     let mut result = score(1, 0);
     result["tick"] = json!(2);
     for (name, seed, target, spawn, contact, exit) in [
@@ -90,7 +90,7 @@ fn corrected_streaks_replay_without_the_session_file() {
         include_str!("../../examples/pickup/round.luau"),
     );
     let mut session: Value = serde_json::from_str(SESSION).unwrap();
-    session["params"]["spawn_distance"] = json!(1);
+    session["params"] = json!({"spawn_distance":1,"first_to":1});
     // Pickup stores the version digit followed by the winner's streak.
     session["starting_saves"] = json!(["MTQ=", "MTI="]);
     c.put("session.json", session.to_string());

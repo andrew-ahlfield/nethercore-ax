@@ -265,6 +265,15 @@ impl Seats<u8> {
         self.device(1, 1, mouse(Pressed)).unwrap();
     }
 
+    pub(crate) fn report_pad(
+        &mut self,
+        ns: u64,
+        seat: usize,
+        reading: crate::local::gamepad_input::GamepadReading,
+    ) -> Result<()> {
+        self.pad_report(ns, seat, Some(reading))
+    }
+
     pub(crate) fn queue_sprint(&mut self) {
         assert!(self.pending.is_empty() && self.samples.is_empty());
         assert_eq!(self.enabled, [false; 2]);
@@ -1141,10 +1150,16 @@ fn pulse_in_the_offline_launcher() {
     let budgets = Budgets::new(32 << 20);
     let mut menu = Launcher::new(&budgets).unwrap();
     let cart = std::env::temp_dir().join(format!("ax-pulse-{}.axrom", std::process::id()));
-    build(Path::new("examples/pulse"))
-        .unwrap()
-        .publish(&cart)
-        .unwrap();
+    // Let the first tag win so the result reports which shot landed.
+    let project = tempfile::tempdir().unwrap();
+    for file in std::fs::read_dir("examples/pulse").unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), project.path().join(file.file_name())).unwrap();
+    }
+    let entry = project.path().join("main.luau");
+    let source = std::fs::read_to_string(&entry).unwrap();
+    std::fs::write(entry, source.replacen("goal = 5", "goal = 1", 1)).unwrap();
+    build(project.path()).unwrap().publish(&cart).unwrap();
     menu.select(cart.clone()).unwrap();
     std::fs::remove_file(cart).unwrap();
     assert!(!menu.paint(&budgets).unwrap().0.is_empty());

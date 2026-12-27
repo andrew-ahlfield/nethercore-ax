@@ -25,7 +25,7 @@ fn round(distance: usize, entry: &str) -> TempDir {
     fs::copy(root.join("actions.json"), root.join("schema.json")).unwrap();
     let session = root.join("duel.json");
     let mut context: Value = serde_json::from_slice(&fs::read(&session).unwrap()).unwrap();
-    context["params"]["spawn_distance"] = json!(distance);
+    context["params"] = json!({"spawn_distance":distance,"first_to":1});
     fs::write(session, context.to_string()).unwrap();
     let contact = distance * 3 - 1;
     for (name, end) in [("hold", contact + 3), ("release", contact)] {
@@ -255,8 +255,14 @@ fn confirmed_round() {
 
     // Only change the winning digit. A different ROM with identical commands
     // must still compare equal; neither ROM nor inputs are the observation.
-    for (digits, visible) in [(r#""0", "1", "1""#, true), (r#""0", "1", ("2")"#, false)] {
-        let variant = round(60, &entry.replace(r#""0", "1", "2""#, digits));
+    for (digits, visible) in [
+        (
+            r#"if s.score[slot] == 2 then "1" else tostring(s.score[slot])"#,
+            true,
+        ),
+        ("(tostring(s.score[slot]))", false),
+    ] {
+        let variant = round(60, &entry.replace("tostring(s.score[slot])", digits));
         let other = play(variant.path(), 182, true, false, false, &[]);
         for (a, b) in straight.iter().zip(other) {
             assert_ne!(a["identity"]["rom_sha256"], b["identity"]["rom_sha256"]);
