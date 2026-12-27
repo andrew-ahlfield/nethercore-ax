@@ -2,6 +2,8 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod audio;
+#[cfg(desktop)]
+mod clipboard;
 #[cfg(test)]
 mod compile_tests;
 mod desktop;
@@ -136,7 +138,7 @@ impl From<Fault> for Failure {
 
 #[derive(Default, Serialize)]
 struct Run<'a> {
-    #[cfg(windows)]
+    #[cfg(desktop)]
     #[serde(skip)]
     paired: bool,
     #[serde(skip)]
@@ -741,7 +743,7 @@ impl<'a> Run<'a> {
                     &mut frames,
                     dir,
                     &mut artifacts,
-                    #[cfg(windows)]
+                    #[cfg(desktop)]
                     local,
                 )?;
                 let mut sound = audio::Output::new(
@@ -938,7 +940,7 @@ impl<'a> Run<'a> {
             let due = match &mut feed {
                 #[cfg(desktop)]
                 Feed::Desktop(desktop, _, slots) => {
-                    #[cfg(windows)]
+                    #[cfg(desktop)]
                     if self.paired && pipe_bytes(&std::io::stdin()).is_none() {
                         return Err(Failure::host("window_closed", "window"));
                     }
@@ -1204,7 +1206,7 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
     let [args @ .., _output @ ("--out" | launch::DEVKIT_OUT), name] = args.as_slice() else {
         return Err(usage("End the command with --out NEW_DIR."));
     };
-    #[cfg(windows)]
+    #[cfg(desktop)]
     if *_output == launch::DEVKIT_OUT {
         use std::io::Read;
         let mut ready = [0];
@@ -1252,7 +1254,7 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
     let dir = files::create_output(name)?;
     let budgets = Budgets::new(32 << 20);
     let mut run = Run {
-        #[cfg(windows)]
+        #[cfg(desktop)]
         paired: *_output == launch::DEVKIT_OUT,
         diagnostics: if *_output == launch::DEVKIT_OUT {
             Diagnostics::default()
@@ -1335,7 +1337,7 @@ Use ax.canvas(w,h, \"uniform\") for equal HUD scales across local views.";
 
 const USAGE: launch::Usage = launch::Usage {
     header: "usage: ax-console [FILE.axrom | COMMAND]
-  No arguments or FILE.axrom    Open the launcher (offline play on Windows)
+  No arguments or FILE.axrom    Open the launcher (offline play on Windows and Linux)
   -h, --help                    Show this help or use COMMAND --help
   --version                     Show runtime and executable SHA-256",
     commands: &[
@@ -1352,7 +1354,7 @@ For --replay, add --paced to export media on the recorded clock of a paced run."
             " ROM --session FILE --ticks N INPUT [--paced] [--mute] --out NEW_DIR",
             " ROM --replay FILE.axr [--spectator | --local-slots LIST] [--mute] --out NEW_DIR",
             " ROM --session FILE --ticks N SCRIPT --record PLAN [--paced] [--expect FILE] [--spectator | --local-slots LIST] [--mute] --out NEW_DIR",
-        ], "INPUT is --neutral, SCRIPT or --split-kbm on Windows. SCRIPT is --input-schema FILE --inputs FILE.
+        ], "INPUT is --neutral, SCRIPT or --split-kbm on Windows and Linux. SCRIPT is --input-schema FILE --inputs FILE.
 Use --split-kbm without --paced. F10 toggles canvas scaling and F11 toggles fullscreen."),
         ("check-window", &[" ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR"],
          "INPUT is --neutral or --input-schema FILE --inputs FILE."),
@@ -1384,7 +1386,7 @@ INPUT is --neutral or SCRIPT. SCRIPT is --input-schema FILE --inputs FILE.
 With --replay or --record, window plays confirmed motion and sound at 120 ticks/s.
 It closes at the end. Esc stops early. F9 toggles sound. --record also saves run.axr.
 With only SCRIPT or --neutral, window shows the final state until you close it.
---paced spaces the updates. Use window --split-kbm [--mute] on Windows for live play.
+--paced spaces the updates. Use window --split-kbm [--mute] on Windows or Linux for live play.
 AUDIO is --audio START..END or --audio PLAN.toml for mix.wav and cues.tsv,
 --mute for silent play or --listen for paced playback on the default device.
 Try --audio 0..15 for the first 15 ticks. A numeric range takes precedence
@@ -1404,8 +1406,14 @@ check-texture --size checks final display pixels at that size. --fit allows frac
 Peer requires a private invite or a provisioned loopback or LAN session.",
 };
 
+#[cfg(unix)]
+pub(crate) use std::os::fd::AsRawFd as RawPipe;
+/// A borrowed pipe end that [`pipe_bytes`] can inspect without reading.
 #[cfg(windows)]
-fn pipe_bytes(pipe: &impl std::os::windows::io::AsRawHandle) -> Option<u32> {
+pub(crate) use std::os::windows::io::AsRawHandle as RawPipe;
+
+#[cfg(windows)]
+fn pipe_bytes(pipe: &impl RawPipe) -> Option<u32> {
     use std::ptr::null_mut;
     use windows_sys::Win32::System::Pipes::PeekNamedPipe;
     let mut bytes = 0;
@@ -1421,6 +1429,31 @@ fn pipe_bytes(pipe: &impl std::os::windows::io::AsRawHandle) -> Option<u32> {
         )
     } != 0)
         .then_some(bytes)
+}
+
+/// Bytes waiting in a pipe, or `None` once the writer is gone and nothing is
+/// left, matching PeekNamedPipe's broken-pipe failure on Windows.
+#[cfg(all(desktop, unix))]
+fn pipe_bytes(pipe: &impl RawPipe) -> Option<u32> {
+    let fd = pipe.as_raw_fd();
+    let mut bytes: libc::c_int = 0;
+    // SAFETY: live borrowed descriptor and writable storage for the count.
+    if unsafe { libc::ioctl(fd, libc::FIONREAD, &mut bytes) } != 0 || bytes < 0 {
+        return None;
+    }
+    if bytes == 0 {
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd, zero timeout, no data read.
+        let ready = unsafe { libc::poll(&mut poll, 1, 0) };
+        if ready < 0 || poll.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            return None;
+        }
+    }
+    Some(bytes as u32)
 }
 
 fn main() -> ExitCode {

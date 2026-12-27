@@ -158,7 +158,7 @@ fn local_play_and_network_seats_follow_the_selected_mode() {
     );
     assert!(menu.start().is_err());
 
-    #[cfg(windows)]
+    #[cfg(desktop)]
     {
         // An invitation may match the player count but not this mode.
         menu.owner = 1;
@@ -455,6 +455,8 @@ fn exported_hotbar_follows_local_controls_without_changing_actions() {
     }
 }
 
+// Simulates a Windows share-mode lock, which Linux has no equivalent for.
+#[cfg(windows)]
 #[test]
 fn controls_follow_the_same_game_and_local_player_across_launches() {
     use crate::local::Control;
@@ -547,6 +549,8 @@ fn controls_follow_the_same_game_and_local_player_across_launches() {
     assert_eq!(fs::read(rom).unwrap(), pulse.bytes());
 }
 
+// Simulates a Windows share-mode lock, which Linux has no equivalent for.
+#[cfg(windows)]
 #[test]
 fn local_library_tracks_reexports_and_never_removes_the_original() {
     crate::ax_compile_worker();
@@ -683,6 +687,8 @@ fn local_library_tracks_reexports_and_never_removes_the_original() {
     assert_eq!(fs::read(&duplicate).unwrap(), b.bytes());
 }
 
+// Used only by the Windows share-mode tests.
+#[cfg(windows)]
 fn inspect_library(menu: &mut Launcher<'_>, pending: impl FnOnce(&mut Launcher<'_>)) {
     let (wake, events) = std::sync::mpsc::channel();
     menu.check_library(move || wake.send(()).unwrap());
@@ -695,6 +701,8 @@ fn inspect_library(menu: &mut Launcher<'_>, pending: impl FnOnce(&mut Launcher<'
     }
 }
 
+// Simulates a Windows share-mode lock, which Linux has no equivalent for.
+#[cfg(windows)]
 #[test]
 fn unavailable_files_are_repairable_outside_the_playable_list() {
     use std::os::windows::fs::OpenOptionsExt;
@@ -798,6 +806,8 @@ fn unavailable_files_are_repairable_outside_the_playable_list() {
     assert!(app.shows("Missing control layout"));
 }
 
+// Simulates a Windows share-mode lock, which Linux has no equivalent for.
+#[cfg(windows)]
 #[test]
 fn same_named_downloads_are_distinct_across_pages() {
     use sha2::Digest;
@@ -1197,7 +1207,7 @@ fn round_trip() {
 }
 
 impl Launcher<'_> {
-    #[cfg(windows)]
+    #[cfg(desktop)]
     pub(crate) fn check_report_keys(&self) {
         // Check the Luau requests without writing to the system clipboard.
         for (key, want) in [("F4", "copy_report"), ("Enter", "back")] {

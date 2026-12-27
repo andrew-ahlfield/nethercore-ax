@@ -94,7 +94,7 @@ impl Monitor {
         let Some(summary) = self.summary() else {
             return;
         };
-        let message = if clipboard_win::set_clipboard_string(&summary).is_ok() {
+        let message = if crate::clipboard::set(&summary).is_ok() {
             "Stats copied"
         } else {
             "Clipboard busy. Press Ctrl+F4 to retry."

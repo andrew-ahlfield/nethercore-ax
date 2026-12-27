@@ -3082,7 +3082,11 @@ impl<'a> Host<'a> {
             }
             #[cfg(desktop)]
             WindowEvent::Occluded(hidden) if self.local.is_some() => {
-                self.display.occluded = hidden;
+                // Windows reports occlusion only for a minimized window. X11
+                // also reports a window that another window merely covers,
+                // which can still present; skipping its frames would time out
+                // a network match. Minimizing is still caught by `visible`.
+                self.display.occluded = cfg!(windows) && hidden;
                 if !hidden {
                     window.request_redraw();
                 }
@@ -3176,6 +3180,10 @@ impl ApplicationHandler for Host<'_> {
         id: winit::event::DeviceId,
         event: winit::event::DeviceEvent,
     ) {
+        crate::local::observe_device(&event);
+        let Some(event) = crate::local::raw_event(event) else {
+            return;
+        };
         if !events.exiting()
             && self.failure.is_none()
             && let Some((origin, seats)) = &mut self.local
@@ -3196,6 +3204,10 @@ impl ApplicationHandler for Host<'_> {
         }
     }
     fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        #[cfg(desktop)]
+        if self.active.as_ref().is_some_and(|a| a.0.id() == id) {
+            crate::local::observe_window(&event);
+        }
         if !events.exiting()
             && self.active.as_ref().is_some_and(|a| a.0.id() == id)
             && self.failure.is_none()
@@ -3515,10 +3527,13 @@ fn unsupported_attachments() {
 
 #[test]
 #[cfg(desktop)]
-#[ignore = "requires a Windows desktop and GPU"]
+#[ignore = "requires a desktop session and GPU"]
 fn surface_admission() {
     use Pool::PlannedGraphics;
+    #[cfg(windows)]
     use winit::platform::windows::EventLoopBuilderExtWindows;
+    #[cfg(not(windows))]
+    use winit::platform::x11::EventLoopBuilderExtX11;
     let b = Budgets::new(32 << 20);
     let mut slot = super::CartridgeSlot::new(&b);
     let mut game = super::pickup(&mut slot);

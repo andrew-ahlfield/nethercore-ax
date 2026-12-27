@@ -1,34 +1,68 @@
 # Linux Console port: status and map
 
-Work in progress on the `linux-console-wip` branch of this fork. It does not build yet.
+The `linux-console-wip` branch of this fork builds and plays the Console on Linux: the launcher, live local play, split keyboard and mouse, gamepads, DevKit test runs and a two-Console match on one machine. Checked on Linux Mint (X11) with a real Xbox pad, and under Xvfb with lavapipe.
 
-## What already works on Linux (upstream `main`, unmodified)
+## Building
 
-- `cargo build --bin ax-console` and `cargo build --bin ax-devkit` succeed with the packages in CONTRIBUTING.md.
-- `ax-devkit copy pulse pulse` and `ax-devkit export pulse pulse.axrom` produce ROMs.
-- `ax-console window pulse.axrom --session session.json --ticks 240 --neutral --out r1` opens a Vulkan window and draws the game (checked under Xvfb with lavapipe). Headless `run`, `draw` and `check-*` commands work as upstream CI says.
+Install the packages in CONTRIBUTING.md (on Ubuntu: `libasound2-dev`, `libudev-dev`, `pkg-config`, CMake and GCC), then:
 
-## What is missing for live play
+```sh
+cargo build --release --bin ax-console --bin ax-devkit
+```
 
-`window --split-kbm` and the launcher's **Play locally** are compiled only on Windows. The branch adds a `desktop` cfg in build.rs (set for Windows and Linux) and starts moving portable `cfg(windows)` gates onto it. Every step pulls in the next module, because the Windows code is one connected unit:
+Optional at run time: `zenity` or `kdialog` for the **Open a cartridge** picker and error dialogs.
 
-main.rs live path -> presentation.rs `Host`/`Desktop` (all of it: scene, prompts, monitor overlay)
--> video.rs (`Player`) -> launcher `controls`, `playing`, `library`, `progress`
--> launcher `room` and `direct::Invitation` (online play, which can stay Windows-only).
+## Playing
 
-## Real Win32 calls that need a Linux counterpart
+- `ax-console` opens the launcher. `ax-console GAME.axrom` opens it on one cartridge. **Play locally** starts live play.
+- `ax-console window GAME.axrom --session session.json --ticks 4096 --split-kbm --out NEW_DIR` plays one session with two players on one keyboard and mouse.
+- A gamepad joins with F8, as on Windows.
+- Library and progress live under `$XDG_DATA_HOME/Nethercore/AX` (default `~/.local/share/Nethercore/AX`). Windows uses `%LOCALAPPDATA%` for the same tree.
 
-| File | Call | Linux plan |
+## How the port is built
+
+`build.rs` sets a `desktop` cfg for Windows and Linux. Code that is portable once its Win32 calls are replaced moved from `cfg(windows)` to `cfg(desktop)`. Real Win32 calls stay on `cfg(windows)`, each with a Linux counterpart:
+
+| Windows | Linux | Where |
 |---|---|---|
-| local.rs | `GetKeyState`, `GetSystemMetrics(SM_SWAPBUTTON)` | track held keys and buttons from winit events; no swap |
-| local/layout.rs | `MapVirtualKeyW`, `VK_*BUTTON` | use the scancode as the key id; own button ids |
-| local/pads.rs | Windows.Gaming.Input | gilrs (new dependency) or evdev |
-| local/pointer.rs | `GetClipCursor`/`ClipCursor` | winit `set_cursor_grab` |
-| video.rs | `IDXGIFactory4::IsCurrent`, `GetMonitorInfoW` | always current; monitor size from winit |
-| presentation/monitor.rs, launcher.rs | clipboard-win | arboard or skip paste |
-| launcher.rs | `GetDriveTypeW`, file attributes | statvfs or skip |
-| desktop.rs | `GetOpenFileNameW`, `MessageBoxW` | zenity/xdg portal; stderr |
-| main.rs | `PeekNamedPipe` (DevKit pairing) | poll(2) on stdin |
-| launcher/room.rs, direct/wire | sockets, pipes, adapters | keep Windows-only for now |
+| `GetKeyState` | held-key table fed from winit window and device events, by evdev scan code | local/held.rs |
+| `MapVirtualKeyW`, `VK_*BUTTON` | scan code as the key id; own mouse ids; raw X11 buttons mapped to Windows numbering | local/held.rs, local/layout.rs |
+| `GetSystemMetrics(SM_SWAPBUTTON)` | never swapped | local.rs |
+| Windows.Gaming.Input | gilrs behind the same `Gamepad`/`GamepadReading` shape; only devices with a south button and a left stick count | local/wgi.rs |
+| `ClipCursor` | `set_cursor_grab` (confined, else locked) | local/pointer.rs |
+| clipboard-win | arboard (X11 and Wayland data control) | clipboard.rs |
+| `GetOpenFileNameW`, `MessageBoxW` | zenity, then kdialog; stderr plus `zenity --error` | desktop.rs |
+| `GetDriveTypeW`, reparse attributes | `statfs` network filesystem check; symlinked ancestors refused | launcher.rs |
+| `IDXGIFactory4::IsCurrent`, `GetMonitorInfoW` | always current; whole monitor as the work area | video.rs |
+| `PeekNamedPipe` | `FIONREAD` plus `poll` for hangup | main.rs |
+| `GetBestInterface` | UDP connect route probe, matched against `if-addrs` | launcher/room.rs |
+| DevKit job object | stdin pipe still carries the ready byte and liveness | apps/devkit/devkit.rs |
 
-At the point this branch stopped, `cargo build --bin ax-console` reported 80 errors, mostly launcher/library.rs, playing.rs and controls.rs depending on Windows-only `Launcher` fields.
+Two platform differences needed behaviour changes, not just a new call:
+
+- X11 reports a covered window as `Occluded`; Windows only does so when it is minimized. Linux ignores `Occluded`, or a covered window would stop presenting and a networked match would time out.
+- A process forked by another thread holds our open files until it execs. On Linux that briefly keeps a released `flock` (progress saves) or a closed pipe end alive. Progress retries its lease for about 50 ms, and the pipe hangup test waits it out.
+
+## Tests
+
+`./tools/check.sh ci` passes on Linux (Python 3.14 is needed for the tool tests, as CONTRIBUTING.md says). Tests that simulate a Windows share-mode lock stay Windows-only.
+
+The desktop and GPU tests marked `#[ignore]` now build on Linux and pass under Xvfb with lavapipe, with real input devices hidden:
+
+```sh
+Xvfb :58 -screen 0 1920x1080x24 &
+export DISPLAY=:58 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json
+bwrap --dev-bind / / --tmpfs /dev/input --tmpfs /run/udev \
+  cargo test --locked --test console --test direct_peer -- --ignored --test-threads=1
+```
+
+Run the Console's own ignored tests one per process (`--exact NAME`): winit allows one event loop per process. `opus::wav::qoa_landmarks` needs ffmpeg 7 or later for its QOA decoder.
+
+Dev builds optimize `sha2`: Linux keeps debug info inside the executable (about 370 MB), and a peer hashes its own executable before the first packet. Unoptimized, that missed the peer handshake wait.
+
+## Known gaps
+
+- Wayland: winit delivers raw `DeviceEvent::Key` only on X11, so split keyboard and mouse is X11 (or XWayland) only. Everything else should work on Wayland but is untested.
+- Key labels in the controls screen are by US position (`KeyA` shows as `A`), not the active layout.
+- No work-area inset: a fullscreen window covers panels.
+- LAN and Internet play were checked only between two Consoles on one machine, not across machines.

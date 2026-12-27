@@ -1,8 +1,15 @@
-//! Windows Gaming Input supplies standard controls and stable object identity.
+//! Windows Gaming Input (gilrs through `wgi` on Linux) supplies standard
+//! controls and stable object identity.
 //! Read only on the window thread. Polling is never part of replay or resimulation.
+#[cfg(not(windows))]
+use super::wgi::{
+    Gamepad, GamepadButtons as Key, GamepadReading, RO_INIT_SINGLETHREADED, RoInitialize,
+    RoUninitialize,
+};
 use super::{Button, Event, Result, Seats};
 use ax_core::input::{PadAxes, controls::PAD};
 use std::{marker::PhantomData, rc::Rc};
+#[cfg(windows)]
 use windows::{
     Gaming::Input::{Gamepad, GamepadButtons as Key, GamepadReading},
     Win32::System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize},
