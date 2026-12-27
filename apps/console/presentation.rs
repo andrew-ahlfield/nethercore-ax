@@ -1,10 +1,10 @@
 //! The Console's mesh and bitmap sink. The VM has already returned value-only recordings;
 //! neither the window nor a readback owns a tick, a callback or a guest handle.
 mod capture;
-#[cfg(windows)]
+#[cfg(desktop)]
 mod monitor;
 mod shadows;
-#[cfg(any(windows, test))]
+#[cfg(any(desktop, test))]
 mod timer;
 use super::surface::{self, Native};
 use super::{Budgets, Failure, Result, Value, View, files, json};
@@ -135,7 +135,7 @@ impl Recording {
         })
     }
 
-    #[cfg(windows)]
+    #[cfg(desktop)]
     fn refresh_live(
         &mut self,
         game: &mut super::Game,
@@ -151,7 +151,7 @@ impl Recording {
         Ok(changed)
     }
 
-    #[cfg(windows)]
+    #[cfg(desktop)]
     pub(super) fn draw_peer(
         &mut self,
         game: &mut super::Game,
@@ -436,7 +436,7 @@ impl<'a> Retained<'a> {
 
 enum Target {
     Standard,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     Live(crate::video::Live),
     CheckTexture,
     Display,
@@ -547,14 +547,14 @@ fn upload_skies(
 // System text sits on the final surface, outside the cartridge's HUD,
 // split views and recorded output. Borrow the installed
 // font when available. A game with no HUD needs it only while waiting.
-#[cfg(windows)]
+#[cfg(desktop)]
 struct Prompt {
     text: &'static str,
     players: Vec<canvas::Quad>,
     footer: [i32; 4],
 }
 
-#[cfg(windows)]
+#[cfg(desktop)]
 impl Prompt {
     fn new(text: &'static str, roster: &[String], local: &[u8], route: &str) -> Self {
         let mut rows = vec![];
@@ -595,34 +595,34 @@ impl Prompt {
     }
 }
 
-#[cfg(windows)]
+#[cfg(desktop)]
 enum Panel<'a> {
     Controls(&'a [canvas::Quad]),
     Message(&'a Prompt),
     Monitor(&'a [canvas::Quad]),
 }
 
-#[cfg(windows)]
+#[cfg(desktop)]
 #[derive(Default)]
 struct Overlay<'a> {
     font: Option<(Bitmap, Reservation<'a>)>,
     monitor: Option<MonitorImage<'a>>,
 }
 
-#[cfg(windows)]
+#[cfg(desktop)]
 struct MonitorImage<'a> {
     size: [u32; 2],
     data: canvas::Uploaded<'static>,
     _memory: Reservation<'a>,
 }
 
-#[cfg(windows)]
+#[cfg(desktop)]
 struct OverlayFrame<'a> {
     _draw: [Reservation<'a>; 3],
     _font_upload: Option<Reservation<'a>>,
 }
 
-#[cfg(windows)]
+#[cfg(desktop)]
 impl<'a> Overlay<'a> {
     fn prepare_monitor(
         &mut self,
@@ -730,7 +730,7 @@ impl<'a> Overlay<'a> {
 
 // wgpu retains submitted resources. Keep their budget reservations until
 // the GPU completes, even when the CPU has moved on to the next tick.
-#[cfg(windows)]
+#[cfg(desktop)]
 struct Submitted<'a> {
     tick: i32,
     _dynamic: [Reservation<'a>; 2],
@@ -741,25 +741,25 @@ struct Submitted<'a> {
 }
 
 pub(super) struct Scene<'a> {
-    #[cfg(windows)]
+    #[cfg(desktop)]
     art: &'a Artwork,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     menu: Option<Box<crate::launcher::Playing>>,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     menu_rows: Option<(Vec<canvas::Quad>, Reservation<'a>)>,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     hint: Option<Instant>,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     submitted: Option<Submitted<'a>>,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     recording_room: Option<usize>,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     prompt: Option<Prompt>,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     mouse_notice: Option<Prompt>,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     overlay: Overlay<'a>,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     monitor: Option<monitor::Monitor>,
     generation: Generation,
     assets: Vec<Retained<'a>>,
@@ -788,7 +788,7 @@ pub(super) struct Scene<'a> {
 }
 
 impl<'a> Scene<'a> {
-    #[cfg(windows)]
+    #[cfg(desktop)]
     fn present_pointer(
         &mut self,
         seats: &mut super::local::Seats,
@@ -904,7 +904,7 @@ impl<'a> Scene<'a> {
         let observe = matches!(target, Target::CheckTexture);
         let display_only = matches!(target, Target::Display);
         let selected = match &target {
-            #[cfg(windows)]
+            #[cfg(desktop)]
             Target::Live(live) => crate::video::open(
                 instance,
                 surface.as_ref().ok_or_else(|| fault("surface"))?,
@@ -929,12 +929,12 @@ impl<'a> Scene<'a> {
             error
         })?;
         let info = adapter.get_info();
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let monitor = match &target {
             Target::Live(live) => Some(monitor::Monitor::new(live, &info, &device, &queue)),
             _ => None,
         };
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let (menu, target) = match target {
             Target::Live(live) => (live.menu, Target::Standard),
             other => (None, other),
@@ -1086,25 +1086,25 @@ impl<'a> Scene<'a> {
             assets[i].skin = assets[assets[i].source].skin;
         }
         let scene = Self {
-            #[cfg(windows)]
+            #[cfg(desktop)]
             art: rom,
-            #[cfg(windows)]
+            #[cfg(desktop)]
             menu,
-            #[cfg(windows)]
+            #[cfg(desktop)]
             menu_rows: None,
-            #[cfg(windows)]
+            #[cfg(desktop)]
             hint: None,
-            #[cfg(windows)]
+            #[cfg(desktop)]
             submitted: None,
-            #[cfg(windows)]
+            #[cfg(desktop)]
             recording_room: None,
-            #[cfg(windows)]
+            #[cfg(desktop)]
             prompt: None,
-            #[cfg(windows)]
+            #[cfg(desktop)]
             mouse_notice: None,
-            #[cfg(windows)]
+            #[cfg(desktop)]
             overlay: Overlay::default(),
-            #[cfg(windows)]
+            #[cfg(desktop)]
             monitor,
             atlases,
             skies,
@@ -1524,14 +1524,14 @@ impl<'a> Scene<'a> {
     }
 
     fn reports_frames(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(desktop)]
         if self.monitor.is_some() {
             return false;
         }
         true
     }
 
-    #[cfg(windows)]
+    #[cfg(desktop)]
     fn retire(&mut self) -> Result<Duration> {
         let Some(submitted) = self.submitted.take() else {
             return Ok(Duration::ZERO);
@@ -1553,7 +1553,7 @@ impl<'a> Scene<'a> {
         }
         // Retire before allocating or resizing the next frame. A previous
         // submission must never change admission or shadow quality.
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let prior_wait = self.retire()?;
         // Only interactive presentation may reduce resolution. The recorded
         // Game views, cameras and input geometry stay at the requested size.
@@ -1570,7 +1570,7 @@ impl<'a> Scene<'a> {
                     divisor,
                     sink,
                     proof,
-                    #[cfg(windows)]
+                    #[cfg(desktop)]
                     prior_wait,
                 )
                 .map_err(|e| e.at(frame.tick))
@@ -1595,7 +1595,7 @@ impl<'a> Scene<'a> {
                 Err(err) if interactive => {
                     // Discard optional display storage before reducing the
                     // game's resolution on a tight device.
-                    #[cfg(windows)]
+                    #[cfg(desktop)]
                     if err.reason == "target_memory" && self.overlay.monitor.take().is_some() {
                         continue;
                     }
@@ -1647,10 +1647,10 @@ impl<'a> Scene<'a> {
         divisor: u32,
         native: Option<(&Window, &mut Native<'a>)>,
         proof: &mut Proof,
-        #[cfg(windows)] prior_wait: Duration,
+        #[cfg(desktop)] prior_wait: Duration,
     ) -> Result<()> {
         let views = &frame.views;
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let rendering = Instant::now();
         let presentation_ns = self.origin.elapsed().as_nanos();
         let size @ [width, height] = display.map(|v| v.div_ceil(divisor));
@@ -1916,7 +1916,7 @@ impl<'a> Scene<'a> {
         let begin = Instant::now();
         let shadows = self.prepare_shadows(&mut plan, &mut attachments.shadows);
         mesh_plan_ns += begin.elapsed().as_nanos();
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let acquiring = Instant::now();
         let surface = if let Some((window, native)) = native {
             let Some(frame) = native
@@ -1929,7 +1929,7 @@ impl<'a> Scene<'a> {
         } else {
             None
         };
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let acquire = acquiring.elapsed();
         // Unmapping an initialized wgpu buffer queues a staging copy.
         // Skip all such uploads when the surface isn't ready to present.
@@ -1943,7 +1943,7 @@ impl<'a> Scene<'a> {
             .unwrap_or_else(|| &surface.as_ref().unwrap().1.texture);
         let output_view = image.create_view(&Default::default());
         let mut encoder = device.create_command_encoder(&Default::default());
-        #[cfg(windows)]
+        #[cfg(desktop)]
         if let Some(monitor) = &mut self.monitor {
             self.overlay.prepare_monitor(
                 monitor,
@@ -2005,7 +2005,7 @@ impl<'a> Scene<'a> {
             });
             blit.draw_regions(&mut pass, &source, edges);
         }
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let _prompt = if let (Some(panel), Some((_, frame))) = (
             self.prompt
                 .as_ref()
@@ -2091,12 +2091,12 @@ impl<'a> Scene<'a> {
                 image.size(),
             );
         }
-        #[cfg(windows)]
+        #[cfg(desktop)]
         if let Some(monitor) = &self.monitor {
             monitor.resolve(&mut encoder);
         }
         let commands = encoder.finish();
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let cpu = rendering.elapsed().saturating_sub(acquire);
         let begin = Instant::now();
         self.queue.submit([commands]);
@@ -2104,15 +2104,15 @@ impl<'a> Scene<'a> {
         let submit_ns = submit.as_nanos();
         self.submissions += 1;
         let presented = surface.is_some();
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let presenting = Instant::now();
         if let Some((window, frame)) = surface {
             window.pre_present_notify();
             self.queue.present(frame);
         }
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let now = Instant::now();
-        #[cfg(windows)]
+        #[cfg(desktop)]
         if let Some(monitor) = &mut self.monitor {
             monitor.submitted();
         }
@@ -2124,22 +2124,22 @@ impl<'a> Scene<'a> {
             let rx = map_readback(&buffer);
             (buffer, rx)
         });
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let overlap = keep
             && self.monitor.is_some()
             && self
                 .recording_room
                 .is_some_and(|bytes| self.budgets.remaining(Pool::Temporary) >= bytes);
-        #[cfg(not(windows))]
+        #[cfg(not(desktop))]
         let overlap = false;
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let waiting = Instant::now();
         if !overlap {
             self.drain()?;
         }
         // Only diagnostics consume a frame receipt. Interactive play keeps
         // numeric observations, never a JSON tree or copied pixel data.
-        #[cfg(windows)]
+        #[cfg(desktop)]
         if let Some(monitor) = &mut self.monitor {
             if overlap {
                 self.submitted = Some(Submitted {
@@ -2485,14 +2485,14 @@ fn finish(mut host: Host<'_>) -> Result<Value> {
     Ok(report)
 }
 
-#[cfg(windows)]
+#[cfg(desktop)]
 mod offline;
-#[cfg(windows)]
+#[cfg(desktop)]
 pub use offline::play;
-#[cfg(windows)]
+#[cfg(desktop)]
 pub(crate) use offline::{Peer, WindowWork, peer};
 
-#[cfg(windows)]
+#[cfg(desktop)]
 fn inspection_origin(presented: Instant, tick: i32) -> Instant {
     presented + Duration::from_millis(500)
         - Duration::from_nanos(crate::tick_deadline_ns(tick as u32))
@@ -2500,7 +2500,7 @@ fn inspection_origin(presented: Instant, tick: i32) -> Instant {
 
 // The committed frame stays in Host.frames[0]. A correction is the only
 // additional recording that must precede it, within the existing view charge.
-#[cfg(windows)]
+#[cfg(desktop)]
 #[derive(Default)]
 struct PeerDisplay {
     correction: Option<Recording>,
@@ -2509,7 +2509,7 @@ struct PeerDisplay {
     occluded: bool,
 }
 
-#[cfg(windows)]
+#[cfg(desktop)]
 impl PeerDisplay {
     // A shared camera can split on the next tick. At most the corrected
     // picture and the current one coexist, each with a view per local seat.
@@ -2614,22 +2614,22 @@ impl PeerDisplay {
 
 struct Host<'a> {
     preview: Option<(&'a mut super::Game, &'a [Option<u8>])>,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     offline: Option<offline::Offline<'a>>,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     live: Option<crate::video::Live>,
     playback: bool,
     sound: Option<crate::audio::Playback>,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     peer: Option<Peer<'a>>,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     last_pad_tick: Option<u64>,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     display: PeerDisplay,
     asset: Option<(&'a mut Artwork, Generation)>,
     budgets: &'a Budgets,
     frames: &'a mut [Recording],
-    #[cfg(windows)]
+    #[cfg(desktop)]
     local: Option<(Instant, super::local::Seats)>,
     proof: Proof<'a>,
     active: Option<(Arc<Window>, Native<'a>, Scene<'a>)>,
@@ -2652,19 +2652,19 @@ impl<'a> Host<'a> {
             budgets,
             frames,
             proof,
-            #[cfg(windows)]
+            #[cfg(desktop)]
             local: None,
-            #[cfg(windows)]
+            #[cfg(desktop)]
             offline: None,
-            #[cfg(windows)]
+            #[cfg(desktop)]
             live: None,
             playback: false,
             sound: None,
-            #[cfg(windows)]
+            #[cfg(desktop)]
             peer: None,
-            #[cfg(windows)]
+            #[cfg(desktop)]
             last_pad_tick: None,
-            #[cfg(windows)]
+            #[cfg(desktop)]
             display: PeerDisplay::default(),
             active: None,
             failure: None,
@@ -2684,7 +2684,7 @@ impl<'a> Host<'a> {
             } else {
                 "Nethercore AX Console"
             });
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let attrs = if let Some((_, seats)) = &mut self.local {
             seats.title_change(
                 self.peer.is_some(),
@@ -2709,11 +2709,11 @@ impl<'a> Host<'a> {
         let window = if self.proof.check {
             events.create_window(attrs.with_inner_size(PhysicalSize::<u32>::from(CHECK_SIZES[0])))
         } else {
-            #[cfg(windows)]
+            #[cfg(desktop)]
             {
                 crate::video::play_window(events, attrs, self.live.as_ref())
             }
-            #[cfg(not(windows))]
+            #[cfg(not(desktop))]
             {
                 let size = play_size(events.primary_monitor().map(|monitor| monitor.size()));
                 events.create_window(attrs.with_inner_size(PhysicalSize::<u32>::from(size)))
@@ -2728,7 +2728,7 @@ impl<'a> Host<'a> {
             self.frames[0].refresh(game, seats, Screen::new(size), self.budgets)?;
             check_mesh(asset, self.frames)?;
         }
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let result = if let Some(live) = &self.live
             && !self.proof.check
         {
@@ -2736,11 +2736,11 @@ impl<'a> Host<'a> {
         } else {
             surface::create(events, window.clone(), self.proof.check)
         };
-        #[cfg(not(windows))]
+        #[cfg(not(desktop))]
         let result = surface::create(events, window.clone(), self.proof.check);
         let (instance, surface) = result.map_err(unsupported)?;
         let target = Target::Standard;
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let target = self.live.take().map_or(target, Target::Live);
         let (scene, display) = Scene::open_target(
             &instance,
@@ -2754,7 +2754,7 @@ impl<'a> Host<'a> {
         window.request_redraw();
         let native = Native::new(display.ok_or_else(|| fault("surface"))?);
         self.active = Some((window, native, scene));
-        #[cfg(windows)]
+        #[cfg(desktop)]
         if let Some((origin, seats)) = &mut self.local {
             let scene = &mut self.active.as_mut().unwrap().2;
             scene.recording_room = self
@@ -2787,7 +2787,7 @@ impl<'a> Host<'a> {
         Ok(())
     }
 
-    #[cfg(windows)]
+    #[cfg(desktop)]
     fn peer_tick(&mut self, events: &ActiveEventLoop) -> Result<()> {
         let Some((window, native, scene)) = &mut self.active else {
             return Ok(());
@@ -2918,7 +2918,7 @@ impl<'a> Host<'a> {
         let Some((window, native, scene)) = &mut self.active else {
             return Ok(());
         };
-        #[cfg(windows)]
+        #[cfg(desktop)]
         if scene.prompt.is_none()
             && let Some(menu) = &mut scene.menu
             && let Some((origin, seats)) = &mut self.local
@@ -2992,7 +2992,7 @@ impl<'a> Host<'a> {
                 events.exit();
                 return Ok(());
             }
-            #[cfg(windows)]
+            #[cfg(desktop)]
             if let Some(monitor) = &mut scene.monitor
                 && let winit::keyboard::PhysicalKey::Code(code @ (KeyCode::F3 | KeyCode::F4)) =
                     event.physical_key
@@ -3033,7 +3033,7 @@ impl<'a> Host<'a> {
                 window.request_redraw();
                 return Ok(());
             }
-            #[cfg(windows)]
+            #[cfg(desktop)]
             if self.local.is_some()
                 && (event.physical_key == KeyCode::Escape
                     || (event.physical_key == KeyCode::F5 && self.offline.is_some()))
@@ -3045,7 +3045,7 @@ impl<'a> Host<'a> {
                 return Ok(());
             }
         }
-        #[cfg(windows)]
+        #[cfg(desktop)]
         if self
             .peer
             .as_ref()
@@ -3080,7 +3080,7 @@ impl<'a> Host<'a> {
                     };
                 window.request_redraw();
             }
-            #[cfg(windows)]
+            #[cfg(desktop)]
             WindowEvent::Occluded(hidden) if self.local.is_some() => {
                 self.display.occluded = hidden;
                 if !hidden {
@@ -3090,7 +3090,7 @@ impl<'a> Host<'a> {
             WindowEvent::Occluded(false) => window.request_redraw(),
             // Independent redraws may refresh an ordinary frame, never bypass
             // an unsubmitted correction to display its following frame.
-            #[cfg(windows)]
+            #[cfg(desktop)]
             WindowEvent::RedrawRequested
                 if self.local.is_some()
                     && !self.display.redraw_allowed(size, window.is_minimized()) => {}
@@ -3116,7 +3116,7 @@ impl<'a> Host<'a> {
                 if let Some((game, seats)) = &mut self.preview {
                     frame.refresh(game, seats, screen, self.budgets)?;
                 }
-                #[cfg(windows)]
+                #[cfg(desktop)]
                 if let Some(offline) = &mut self.offline {
                     frame.refresh_live(&mut offline.game, &offline.locals, screen, scene)?;
                 } else if let Some(peer) = &mut self.peer {
@@ -3131,7 +3131,7 @@ impl<'a> Host<'a> {
                     return Ok(());
                 }
                 scene.frame(frame, size, Some((window, native)), &mut self.proof)?;
-                #[cfg(windows)]
+                #[cfg(desktop)]
                 if scene.submissions != n as u64
                     && scene.prompt.is_none()
                     && !frame.predicted
@@ -3162,14 +3162,14 @@ impl<'a> Host<'a> {
 }
 
 impl ApplicationHandler for Host<'_> {
-    #[cfg(windows)]
+    #[cfg(desktop)]
     fn exiting(&mut self, _: &ActiveEventLoop) {
         if let Some((_, seats)) = &mut self.local {
             seats.release_pointer();
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(desktop)]
     fn device_event(
         &mut self,
         events: &ActiveEventLoop,
@@ -3206,7 +3206,7 @@ impl ApplicationHandler for Host<'_> {
         }
     }
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
-        #[cfg(windows)]
+        #[cfg(desktop)]
         if !events.exiting()
             && let Some((window, _, scene)) = &mut self.active
             && let Some(menu) = &mut scene.menu
@@ -3226,7 +3226,7 @@ impl ApplicationHandler for Host<'_> {
             }
             window.request_redraw();
         }
-        #[cfg(windows)]
+        #[cfg(desktop)]
         if !events.exiting() && self.peer.is_some() {
             if let Err(e) = self.peer_tick(events) {
                 self.failure = Some(e);
@@ -3234,7 +3234,7 @@ impl ApplicationHandler for Host<'_> {
             }
             return;
         }
-        #[cfg(windows)]
+        #[cfg(desktop)]
         if !events.exiting()
             && let Some(offline) = &mut self.offline
             && let Some((origin, seats)) = &mut self.local
@@ -3299,7 +3299,7 @@ impl<'a> Desktop<'a> {
         frames: &'a mut [Recording],
         dir: &'a Path,
         artifacts: &'a mut Vec<Value>,
-        #[cfg(windows)] local: Option<super::local::Seats>,
+        #[cfg(desktop)] local: Option<super::local::Seats>,
     ) -> Result<Self> {
         #[cfg(test)]
         crate::compile_tests::device_boundary();
@@ -3315,13 +3315,13 @@ impl<'a> Desktop<'a> {
                 artifacts,
             },
         );
-        #[cfg(windows)]
+        #[cfg(desktop)]
         {
             host.local = local.map(|seats| (Instant::now(), seats));
         }
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let playback = host.local.is_none();
-        #[cfg(not(windows))]
+        #[cfg(not(desktop))]
         let playback = true;
         host.playback = playback;
         let mut desktop = Self {
@@ -3428,7 +3428,7 @@ impl<'a> Desktop<'a> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(desktop)]
 impl Desktop<'_> {
     pub fn seats(&mut self) -> &mut super::local::Seats {
         &mut self.host.local.as_mut().unwrap().1
@@ -3514,7 +3514,7 @@ fn unsupported_attachments() {
 }
 
 #[test]
-#[cfg(windows)]
+#[cfg(desktop)]
 #[ignore = "requires a Windows desktop and GPU"]
 fn surface_admission() {
     use Pool::PlannedGraphics;

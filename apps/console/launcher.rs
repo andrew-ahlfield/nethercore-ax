@@ -39,13 +39,13 @@ impl From<super::Failure> for PlayError {
     }
 }
 
-#[cfg(windows)]
+#[cfg(desktop)]
 mod controls;
-#[cfg(windows)]
+#[cfg(desktop)]
 pub(crate) use controls::playing::Playing;
-#[cfg(windows)]
+#[cfg(desktop)]
 mod library;
-#[cfg(windows)]
+#[cfg(desktop)]
 pub(crate) mod progress;
 #[cfg(windows)]
 mod room;

@@ -26,7 +26,7 @@ use winit::{
 
 type Result<T> = std::result::Result<T, &'static str>;
 
-#[cfg(windows)]
+#[cfg(desktop)]
 pub(crate) fn canvas([w, h]: [u32; 2]) -> canvas::Canvas {
     canvas::Canvas::new([0, 0, w.max(1), h.max(1)], Some([480, 270]))
 }

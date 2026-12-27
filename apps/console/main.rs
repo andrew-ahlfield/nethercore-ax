@@ -12,7 +12,7 @@ mod input;
 mod launch;
 mod launcher;
 mod link;
-#[cfg(windows)]
+#[cfg(desktop)]
 mod local;
 mod presentation;
 mod replay;
@@ -20,7 +20,7 @@ mod replay;
 mod rows;
 #[path = "../shared/surface.rs"]
 mod surface;
-#[cfg(windows)]
+#[cfg(desktop)]
 mod video;
 
 use ax_core::{
@@ -221,7 +221,7 @@ enum Feed<'a, 'b> {
         slots: usize,
         paced: bool,
     },
-    #[cfg(windows)]
+    #[cfg(desktop)]
     Desktop(
         &'a mut presentation::Desktop<'b>,
         &'a ActionSchema,
@@ -383,7 +383,7 @@ impl<'a> Run<'a> {
                 "--split-kbm already runs at real time. Omit --paced.",
             ));
         }
-        #[cfg(not(windows))]
+        #[cfg(not(desktop))]
         if split {
             return Err(Failure::new(6, "unsupported", "split_kbm", "inputs"));
         }
@@ -525,7 +525,7 @@ impl<'a> Run<'a> {
                 .transpose()?,
         };
         let source = source.as_ref().unwrap_or(&cart);
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let local = if split {
             let limit = rom
                 .local_player_limit(&context.mode, &cart)
@@ -730,7 +730,7 @@ impl<'a> Run<'a> {
             let (_bank, mut art) = slot.take_media().unwrap();
             let graphics = if split || playback {
                 let mut artifacts = Vec::new();
-                #[cfg(windows)]
+                #[cfg(desktop)]
                 if let Some(input) = &local {
                     game.set_binding_labels(input.labels(&(1..=slots as u8).collect::<Vec<_>>()));
                 }
@@ -770,9 +770,9 @@ impl<'a> Run<'a> {
                         sound.as_mut(),
                     )
                 } else {
-                    #[cfg(not(windows))]
+                    #[cfg(not(desktop))]
                     unreachable!("split input rejected at admission");
-                    #[cfg(windows)]
+                    #[cfg(desktop)]
                     self.drive(
                         &mut game,
                         ticks,
@@ -792,9 +792,9 @@ impl<'a> Run<'a> {
                     driven?;
                     desktop.finish_playback(&seats)?
                 } else {
-                    #[cfg(not(windows))]
+                    #[cfg(not(desktop))]
                     unreachable!("split input rejected at admission");
-                    #[cfg(windows)]
+                    #[cfg(desktop)]
                     {
                         // Keep observed capabilities even if a later update or draw failed.
                         if desktop.used_standard() {
@@ -936,8 +936,9 @@ impl<'a> Run<'a> {
         };
         while self.forward < i32::from(ticks) {
             let due = match &mut feed {
-                #[cfg(windows)]
+                #[cfg(desktop)]
                 Feed::Desktop(desktop, _, slots) => {
+                    #[cfg(windows)]
                     if self.paired && pipe_bytes(&std::io::stdin()).is_none() {
                         return Err(Failure::host("window_closed", "window"));
                     }
@@ -1000,7 +1001,7 @@ impl<'a> Run<'a> {
                                 None => history.step(frame, source, &samples[i..i + *slots])?,
                             }
                         }
-                        #[cfg(windows)]
+                        #[cfg(desktop)]
                         Feed::Desktop(desktop, source, _) => {
                             history.step(frame, source, desktop.seats().row(frame)?)?
                         }
@@ -1108,7 +1109,7 @@ impl<'a> Run<'a> {
         }
         // The last pump can dispatch a whole burst after creating the window.
         // Paint that final boundary even for a one-tick play or a late resize.
-        #[cfg(windows)]
+        #[cfg(desktop)]
         if let Feed::Desktop(desktop, _, slots) = &mut feed {
             desktop.pump(game, slots)?;
         }
