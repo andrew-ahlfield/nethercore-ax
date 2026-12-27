@@ -1,8 +1,14 @@
 //! Generated winit events and gamepad readings only. No OS input, focus changes or device manipulation.
+#[cfg(not(windows))]
+use super::held::{VK_LBUTTON, VK_RBUTTON};
 use super::*;
 use crate::{Budgets, CartridgeSlot, WINDOW, local_history, pickup};
 use std::time::Duration;
+#[cfg(windows)]
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LBUTTON, VK_RBUTTON, VK_SPACE};
+/// Linux keys are tracked by evdev scan code; Space is 57.
+#[cfg(not(windows))]
+const VK_SPACE: u16 = 57;
 use winit::event::{
     ElementState::{Pressed, Released},
     RawKeyEvent,
@@ -69,7 +75,7 @@ fn local_play_starts_ready_but_ignores_held_controls() {
 
 #[test]
 fn one_local_player_keeps_the_guest_slot_across_devices() {
-    use windows::Gaming::Input::{GamepadButtons, GamepadReading};
+    use crate::local::gamepad_input::{GamepadButtons, GamepadReading};
     let schema = ActionSchema::new(&[ax_core::input::Action {
         name: "move",
         kind: ActionKind::Button,
@@ -278,7 +284,7 @@ impl Seats<u8> {
     }
 
     pub(crate) fn aim_and_guard(&mut self, tick: u64) {
-        use windows::Gaming::Input::{GamepadButtons, GamepadReading};
+        use crate::local::gamepad_input::{GamepadButtons, GamepadReading};
         let ns = at(tick);
         self.device(ns, 1, physical(KeyCode::ArrowRight, Pressed))
             .unwrap();
@@ -535,7 +541,7 @@ fn controls_leave_a_sealed_row_alone_and_wait_for_neutral_on_resume() {
 
 #[test]
 fn game_menu_buttons_stay_independent_of_console_pause() {
-    use windows::Gaming::Input::{GamepadButtons as Key, GamepadReading};
+    use gamepad_input::{GamepadButtons as Key, GamepadReading};
     crate::ax_compile_worker();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -663,8 +669,8 @@ fn restoring_either_side_of_a_swap_returns_the_default_buttons() {
 
 #[test]
 fn alternate_controls_follow_the_local_set_across_solo_and_invited_seats() {
+    use crate::local::gamepad_input::{GamepadButtons as Key, GamepadReading};
     use ax_core::input::Action;
-    use windows::Gaming::Input::{GamepadButtons as Key, GamepadReading};
     let schema = ActionSchema::new(&["hit", "tag"].map(|name| Action {
         name,
         kind: ActionKind::Button,
@@ -784,7 +790,7 @@ fn alternate_controls_follow_the_local_set_across_solo_and_invited_seats() {
 
 #[test]
 fn four_seats_route_keyboard_mouse_and_pads_after_a_swap() {
-    use windows::Gaming::Input::{GamepadButtons, GamepadReading};
+    use crate::local::gamepad_input::{GamepadButtons, GamepadReading};
     let schema = focused().layout.schema;
     let mut s = Seats::<u8>::local(&schema, 4, 0).unwrap();
     s.assign(&[1, 2, 3, 4], &[4, 2, 1, 3]);
@@ -1256,8 +1262,8 @@ fn generated_transitions_reach_game_and_replay_across_dispatches() {
 #[test]
 fn pulse_in_the_offline_launcher() {
     use crate::launcher::Launcher;
+    use crate::local::gamepad_input::{GamepadButtons as PadKey, GamepadReading};
     use ax_core::cartridge::export::build;
-    use windows::Gaming::Input::{GamepadButtons as PadKey, GamepadReading};
     crate::ax_compile_worker();
     let budgets = Budgets::new(32 << 20);
     let mut menu = Launcher::new(&budgets).unwrap();
@@ -1312,7 +1318,7 @@ fn pulse_in_the_offline_launcher() {
 #[test]
 fn captured_aim_and_fire_survive_another_pointer_at_launch() {
     use ax_core::{game::MouseMode, input::Action};
-    use windows::Gaming::Input::{GamepadButtons, GamepadReading};
+    use gamepad_input::{GamepadButtons, GamepadReading};
     let schema = ActionSchema::new(&[
         Action {
             name: "fire",
@@ -1432,7 +1438,7 @@ fn disconnect_one_pointer_keeps_another_pointer_playable() {
 
 #[test]
 fn pointer_disconnect_preserves_pad_and_requires_neutral_rejoin() {
-    use windows::Gaming::Input::{GamepadButtons, GamepadReading};
+    use gamepad_input::{GamepadButtons, GamepadReading};
     let mut s = armed(false);
     s.pointer.request(ax_core::game::MouseMode::Captured);
     s.pad_report(0, 1, Some(GamepadReading::default())).unwrap();
@@ -1627,8 +1633,8 @@ fn a_two_player_mouse_binding_must_still_have_a_route_at_five() {
 
 #[test]
 fn fifth_player_shares_a_console_with_four_pads() {
+    use crate::local::gamepad_input::{GamepadButtons, GamepadReading};
     use ax_core::input::Action;
-    use windows::Gaming::Input::{GamepadButtons, GamepadReading};
     let schema = ActionSchema::new(&["hit", "tag"].map(|name| Action {
         name,
         kind: ActionKind::Button,
@@ -1680,9 +1686,9 @@ fn fifth_player_shares_a_console_with_four_pads() {
 
 #[test]
 fn four_players_lose_and_regain_only_their_own_controls() {
+    use crate::local::gamepad_input::{GamepadButtons as PadKey, GamepadReading};
     use ActionKind::*;
     use ax_core::input::Action;
-    use windows::Gaming::Input::{GamepadButtons as PadKey, GamepadReading};
     let schema = ActionSchema::new(
         &[
             ("drive", Vector),

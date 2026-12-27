@@ -14,10 +14,29 @@ use layout::{RIGHT, Snapshot};
 pub(crate) use pads::ButtonCapture;
 use pads::{Apartment, Pad};
 use std::{cell::Cell, collections::VecDeque, path::Path, rc::Rc};
+#[cfg(not(windows))]
+mod held;
+#[cfg(not(windows))]
+pub(crate) mod wgi;
+/// The gamepad reading types, shared by tests on every host.
+#[cfg(test)]
+pub(crate) mod gamepad_input {
+    #[cfg(not(windows))]
+    pub(crate) use super::wgi::{GamepadButtons, GamepadReading};
+    #[cfg(windows)]
+    pub(crate) use windows::Gaming::Input::{GamepadButtons, GamepadReading};
+}
+#[cfg(not(windows))]
+pub(crate) use held::VK_LCONTROL;
+#[cfg(not(windows))]
+use held::{VK_LMENU, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RWIN};
+#[cfg(not(windows))]
+pub(crate) use held::{observe_device, observe_window, raw_event};
+#[cfg(windows)]
+pub(crate) use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_LCONTROL;
+#[cfg(windows)]
 use windows_sys::Win32::UI::{
-    Input::KeyboardAndMouse::{
-        GetKeyState, VK_LCONTROL, VK_LMENU, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RWIN,
-    },
+    Input::KeyboardAndMouse::{GetKeyState, VK_LMENU, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RWIN},
     WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON},
 };
 use winit::{
@@ -118,6 +137,32 @@ pub struct Seats<Id = DeviceId> {
     input_floor_ns: u64,
 }
 
+#[cfg(not(windows))]
+pub(crate) fn down(vk: u16) -> bool {
+    held::down(vk)
+}
+// Windows tracks held keys itself; nothing to observe.
+#[cfg(windows)]
+pub(crate) fn observe_window(_: &WindowEvent) {}
+#[cfg(windows)]
+pub(crate) fn observe_device(_: &DeviceEvent) {}
+/// Raw events already use the Windows numbering the seats expect.
+#[cfg(windows)]
+pub(crate) fn raw_event(event: DeviceEvent) -> Option<DeviceEvent> {
+    Some(event)
+}
+
+/// Whether the user swapped the primary and secondary mouse buttons. Linux
+/// applies any swap before winit sees the button, so it is never swapped here.
+fn swapped_buttons() -> bool {
+    // SAFETY: a plain system metric query.
+    #[cfg(windows)]
+    return unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    #[cfg(not(windows))]
+    return false;
+}
+
+#[cfg(windows)]
 pub(crate) fn down(vk: u16) -> bool {
     // SAFETY: integer virtual keys only. Read on the window thread during
     // dispatch: asynchronous state can already include later queued edges.
@@ -150,7 +195,7 @@ pub(crate) fn pointer_button(button: winit::event::MouseButton) -> Option<Contro
     let index = match button {
         Left | Right => {
             // Window events are logical, while raw mouse events follow hardware.
-            let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+            let swapped = swapped_buttons();
             u8::from((button == Right) != swapped)
         }
         Middle => 2,
@@ -164,7 +209,7 @@ pub(crate) fn pointer_button(button: winit::event::MouseButton) -> Option<Contro
 fn snapshot(layout: &Layout) -> Snapshot {
     // SAFETY: match the physical button reported by raw input even when the
     // user has swapped the logical buttons.
-    layout.snapshot(unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 }, down)
+    layout.snapshot(swapped_buttons(), down)
 }
 
 impl<Id: Copy + Eq> Seats<Id> {
