@@ -637,11 +637,21 @@ fn message(reason: &str) -> &'static str {
 pub(super) fn data_base() -> Option<PathBuf> {
     #[cfg(windows)]
     return std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    // XDG ignores a relative XDG_DATA_HOME. A fresh account may not have the
+    // base yet; the spec creates missing data directories with mode 0700.
     #[cfg(not(windows))]
-    return std::env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|v| v.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
+        let _ = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&base);
+        Some(base)
+    }
 }
 
 /// Linux: print the fatal message and, when a desktop is present, show it too.

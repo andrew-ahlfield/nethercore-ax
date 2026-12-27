@@ -1529,7 +1529,7 @@ fn main() -> ExitCode {
                 "tick_range" => {
                     let _ = writeln!(
                         err,
-                        "Use --ticks 1-{SCRIPT_TICKS} for scripts or 1-{LIVE_TICKS} for live play at {TICK_HZ} Hz. For longer Windows play, open the ROM in the launcher."
+                        "Use --ticks 1-{SCRIPT_TICKS} for scripts or 1-{LIVE_TICKS} for live play at {TICK_HZ} Hz. For longer play, open the ROM in the launcher."
                     );
                 }
                 _ => {}

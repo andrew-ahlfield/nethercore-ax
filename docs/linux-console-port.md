@@ -16,7 +16,8 @@ Optional at run time: `zenity` or `kdialog` for the **Open a cartridge** picker 
 
 - `ax-console` opens the launcher. `ax-console GAME.axrom` opens it on one cartridge. **Play locally** starts live play.
 - `ax-console window GAME.axrom --session session.json --ticks 4096 --split-kbm --out NEW_DIR` plays one session with two players on one keyboard and mouse.
-- A gamepad joins with F8, as on Windows.
+- A gamepad joins with F8, as on Windows. A pad connected before launch joins by itself.
+- `ax-devkit try NAME DIR` opens every windowed example in a play window, including Pulse and Cue.
 - Library and progress live under `$XDG_DATA_HOME/Nethercore/AX` (default `~/.local/share/Nethercore/AX`). Windows uses `%LOCALAPPDATA%` for the same tree.
 
 ## How the port is built
@@ -66,3 +67,4 @@ Dev builds optimize `sha2`: Linux keeps debug info inside the executable (about 
 - Key labels in the controls screen are by US position (`KeyA` shows as `A`), not the active layout.
 - No work-area inset: a fullscreen window covers panels.
 - LAN and Internet play were checked only between two Consoles on one machine, not across machines.
+- The user guides in `docs/` (console.md, peer-input.md) still describe the launcher and live play as Windows-only.
