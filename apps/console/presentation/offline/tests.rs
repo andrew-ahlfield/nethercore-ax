@@ -23,7 +23,7 @@ fn single_race(root: &Path) -> String {
 }
 
 #[test]
-fn start_restarts_only_after_a_result_and_only_when_unbound() {
+fn select_resets_only_after_a_result_and_only_when_unbound() {
     use crate::local::gamepad_input::{GamepadButtons as Pad, GamepadReading};
     crate::ax_compile_worker();
     let dir = tempfile::tempdir().unwrap();
@@ -34,7 +34,7 @@ fn start_restarts_only_after_a_result_and_only_when_unbound() {
     let budgets = Budgets::new(32 << 20);
     for (bound, held) in [(false, false), (false, true), (true, false)] {
         if bound {
-            let controls = "\n[controls]\nmove={key=\"Space\",mouse=\"Right\",pad=\"Menu\"}\n";
+            let controls = "\n[controls]\nmove={key=\"Space\",mouse=\"Right\",pad=\"View\"}\n";
             fs::write(root.join("ax.toml"), format!("{manifest}{controls}")).unwrap();
         }
         fs::write(&rom, build(root).unwrap().bytes()).unwrap();
@@ -48,7 +48,7 @@ fn start_restarts_only_after_a_result_and_only_when_unbound() {
             let at = |tick| Duration::from_nanos(crate::tick_deadline_ns(tick));
             let press = |seats: &mut Seats<u8>, tick: u32, down: bool| {
                 let reading = GamepadReading {
-                    Buttons: if down { Pad::Menu } else { Pad::default() },
+                    Buttons: if down { Pad::View } else { Pad::default() },
                     ..Default::default()
                 };
                 let ns = at(tick).as_nanos() as u64 + 1;
