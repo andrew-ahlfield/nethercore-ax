@@ -70,6 +70,9 @@ impl Offline<'_> {
                 .phase("update")
                 .at(self.game.frame()));
         }
+        // Select resets like F5 once the match has a result. An earlier press is
+        // dropped so it cannot throw away a match in progress.
+        self.reset |= seats.take_reset() && self.game.confirmed_result().is_some();
         Ok(crate::tick_wait(self.game.frame(), elapsed))
     }
 }

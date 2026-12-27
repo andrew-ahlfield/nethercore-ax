@@ -247,6 +247,15 @@ impl Layout {
         self.sets.get(row.seat)?.get(row.action).map(Vec::as_slice)
     }
 
+    /// Whether any player on this Console plays with this pad button.
+    pub(super) fn uses_pad(&self, button: u8) -> bool {
+        self.sets
+            .iter()
+            .flatten()
+            .flatten()
+            .any(|c| *c == Control::Pad(button))
+    }
+
     pub fn reclaims(&self, seat: usize) -> bool {
         self.displaced.iter().any(|&(i, _)| i == seat)
     }

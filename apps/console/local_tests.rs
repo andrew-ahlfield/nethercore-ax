@@ -265,6 +265,15 @@ impl Seats<u8> {
         self.device(1, 1, mouse(Pressed)).unwrap();
     }
 
+    pub(crate) fn report_pad(
+        &mut self,
+        ns: u64,
+        seat: usize,
+        reading: crate::local::gamepad_input::GamepadReading,
+    ) -> Result<()> {
+        self.pad_report(ns, seat, Some(reading))
+    }
+
     pub(crate) fn queue_sprint(&mut self) {
         assert!(self.pending.is_empty() && self.samples.is_empty());
         assert_eq!(self.enabled, [false; 2]);

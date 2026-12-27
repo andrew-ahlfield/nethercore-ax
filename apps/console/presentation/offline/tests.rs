@@ -16,6 +16,59 @@ fn copy_pickup(root: &Path) -> String {
 }
 
 #[test]
+fn select_resets_only_after_a_result_and_only_when_unbound() {
+    use crate::local::gamepad_input::{GamepadButtons as Pad, GamepadReading};
+    crate::ax_compile_worker();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("main.luau"), copy_pickup(root)).unwrap();
+    let manifest = fs::read_to_string(root.join("ax.toml")).unwrap();
+    let rom = root.join("race.axrom");
+    let budgets = Budgets::new(32 << 20);
+    for (bound, held) in [(false, false), (false, true), (true, false)] {
+        if bound {
+            let controls = "\n[controls]\nmove={key=\"Space\",mouse=\"Right\",pad=\"View\"}\n";
+            fs::write(root.join("ax.toml"), format!("{manifest}{controls}")).unwrap();
+        }
+        fs::write(&rom, build(root).unwrap().bytes()).unwrap();
+        let mut menu = Launcher::new(&budgets).unwrap();
+        menu.select(rom.clone()).unwrap();
+        assert!(menu.event("Enter", [-1.; 2], |_| unreachable!()).unwrap());
+        menu.play(|_, game, schema| {
+            let mut seats = Seats::<u8>::new(&schema, 2, 0)?;
+            let mut live = Offline::new(game, schema, 2)?;
+            seats.hold_pickup();
+            let at = |tick| Duration::from_nanos(crate::tick_deadline_ns(tick));
+            let press = |seats: &mut Seats<u8>, tick: u32, down: bool| {
+                let reading = GamepadReading {
+                    Buttons: if down { Pad::View } else { Pad::default() },
+                    ..Default::default()
+                };
+                let ns = at(tick).as_nanos() as u64 + 1;
+                seats.report_pad(ns, 1, reading)
+            };
+            for tick in 1..=184 {
+                live.advance(at(tick), &mut seats)?;
+                let finished = tick >= 179;
+                assert_eq!(live.game.confirmed_result().is_some(), finished);
+                let pressed = tick > 182 && !bound && !held;
+                assert_eq!(live.reset, pressed, "bound={bound} held={held} tick={tick}");
+                match tick {
+                    1 => press(&mut seats, tick, false)?,
+                    // An early press is dropped, even if held through the result.
+                    10 => press(&mut seats, tick, true)?,
+                    20 if !held => press(&mut seats, tick, false)?,
+                    182 => press(&mut seats, tick, true)?,
+                    _ => {}
+                }
+            }
+            Ok(false)
+        })
+        .unwrap();
+    }
+}
+
+#[test]
 fn explain_stopped_pickup_and_play_again() {
     crate::ax_compile_worker();
     let dir = tempfile::tempdir().unwrap();
