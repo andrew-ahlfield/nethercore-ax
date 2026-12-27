@@ -1,4 +1,4 @@
-return function(ui, s, preview, replace, quote, number, projectPoint, examples, projects)
+return function(ui, s, preview, replace, quote, number, projectPoint, examples, projects, catalog)
     local function refreshAssets()
         if s.costs then s.costs[3]=true end
         s.request='refresh'
@@ -43,7 +43,6 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
     end
     local meshes, index, sources = {}, {}, {}
     if project then
-        local catalog = assert(project.list())
         meshes, sources = catalog.meshes or {}, catalog.assets
         for i,id in meshes do index[id] = i end
         s.mesh = meshes[1]
@@ -128,6 +127,28 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
         if event == 'saved' then
             s.dirty,s.confirm,s.message = false,nil,'Saved.'
             if s.costs then s.costs[3]=true end
+            return rows
+        end
+        if s.opening then
+            if drag then s.world,drag = drag.original,nil end
+            if event=='blur' or event=='resize' then s.capture=nil end
+            s.view,s.frameBox = nil,nil
+            local left,top = (width-320)/2,height/2-44
+            if s.opening == 'stopping' then
+                row(nil,'Cancelling...',left,top,320,32)
+            else
+                row(nil,'Opening project...',left,top,320,32)
+                row('cancelOpen','Cancel',left,top+40,128,32)
+                if event=='paint' then
+                    paint('cancelOpen')
+                else
+                    local modal = {focus='cancelOpen',capture=s.capture}
+                    if event=='Escape' or ui.update(rows,modal,event,x,y)=='cancelOpen' then
+                        s.request,s.opening = 'cancelOpen','stopping'
+                    end
+                    s.capture = modal.capture
+                end
+            end
             return rows
         end
         if s.saving and (event == 'Escape' or event == 'close') then
