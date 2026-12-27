@@ -111,6 +111,7 @@ pub struct Seats<Id = DeviceId> {
     join_pads: bool,
     ready: bool,
     pads_unavailable: bool,
+    restart: bool,
     samplers: Box<[ActionSampler]>,
     // Physical keyboard, mouse and pad bindings stay put. Only the destination
     // of a newly sampled row changes, never the order of recorded player slots.
@@ -256,6 +257,7 @@ impl<Id: Copy + Eq> Seats<Id> {
             join_pads: false,
             ready: false,
             pads_unavailable: false,
+            restart: false,
             focused: false,
             inside: false,
             pointer: pointer::Pointer::default(),

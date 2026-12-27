@@ -94,6 +94,14 @@ pub(super) fn start(source: &str, delivery: Delivery) -> Game {
     start_seeded(source, delivery, 2)
 }
 
+// One race decides the match, so its outcome is the subject of the test.
+fn start_race(source: &str, delivery: Delivery) -> Game {
+    start(
+        &source.replacen("params.first_to or 5", "params.first_to or 1", 1),
+        delivery,
+    )
+}
+
 fn start_seeded(source: &str, delivery: Delivery, seed: u16) -> Game {
     ax_compile_worker();
     let manifest = Manifest {
@@ -861,9 +869,9 @@ fn pickup_round_retracts_a_predicted_tie() {
     let mut sender = session(&[Local, Remote(0)], 1);
     let mut local =
         InputSession::new(&[Local; 2], 3, schema.clone(), Port(0, Default::default())).unwrap();
-    let mut peer = start(source, Delivery::OfflineReplay);
-    let mut game = start(source, Delivery::Live);
-    let mut straight = start(source, Delivery::OfflineReplay);
+    let mut peer = start_race(source, Delivery::OfflineReplay);
+    let mut game = start_race(source, Delivery::Live);
+    let mut straight = start_race(source, Delivery::OfflineReplay);
     let deadline = Instant::now() + Duration::from_secs(5);
     while (receiver.poll().unwrap(), sender.poll().unwrap())
         != (SessionState::Running, SessionState::Running)

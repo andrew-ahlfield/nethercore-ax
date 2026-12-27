@@ -126,6 +126,7 @@ Take the time you need to choose files. Join waits for everyone. **Cancel** or *
 Run `cargo test --locked --release -p ax-core --test direct_peer peer_hud::confirmed_round -- --exact --nocapture --test-threads=1`. It prints the score and hashes, then releases its private files. For the same manual check in an empty folder, use the matching apps on PATH and Python 3.
 
 ```python
+import json
 from pathlib import Path
 from subprocess import run
 from struct import pack
@@ -133,7 +134,9 @@ run(["ax-devkit", "copy", "pickup", "source"], check=True)
 main = Path("source/main.luau")
 main.write_bytes(main.read_bytes().replace(b"local reward = 1", b"local reward = 2"))
 run(["ax-devkit", "export", "source", "pickup.axrom"], check=True)
-Path("duel.json").write_bytes(Path("source/session.json").read_bytes())
+session = json.loads(Path("source/session.json").read_bytes())
+session["params"]["first_to"] = 1  # one race decides the match
+Path("duel.json").write_text(json.dumps(session))
 Path("schema.json").write_text('{"version":1,"actions":[{"name":"move","kind":"button"}]}')
 for name, end in [("hold", 182), ("release", 179)]:
     Path(name + ".bin").write_bytes(b"".join(
@@ -142,7 +145,7 @@ for name, end in [("hold", 182), ("release", 179)]:
 
 Keep `pickup.axrom`, `duel.json`, `schema.json`, `hold.bin` and `release.bin` together in a fresh player folder. Use the same prebuilt Console throughout.
 
-- Seed 2, `pickup-duel`, teams 1 and 2, null saves, `spawn_distance=60`. Before Host and Join choose **Choose seat recording** in each launcher. This replaces only that seat’s Space input with #223 samples, one 44-byte row per tick, validated against adjacent `schema.json`. Each process still exchanges live authenticated packets and runs its own Game. No playback of results or remote samples. Match lengths and delay settings.
+- Seed 2, `pickup-duel`, teams 1 and 2, null saves, `spawn_distance=60`, `first_to=1`. Before Host and Join choose **Choose seat recording** in each launcher. This replaces only that seat’s Space input with #223 samples, one 44-byte row per tick, validated against adjacent `schema.json`. Each process still exchanges live authenticated packets and runs its own Game. No playback of results or remote samples. Match lengths and delay settings.
 - Both hold from tick 0: expect 2–0 at 179. Then seat 1 releases at 179 while seat 2 holds: expect 0–2. Repeat the release with **Delay tick** selected on both sides, type `179` (Backspace clears digits). A delay needs a following tick. Swap host seats and repeat, keeping the files assigned by Game seat.
 - Compare the white seat underline and winning frame on both displays. With delayed release, seat 2 should briefly see the wrong left/cyan winner, then the right/gold winner and 0–2. Recorded delivery holds the prediction for half a second after submission. Ordinary redraws show the latest due frame after up to eight updates; the prediction, correction, following frame and final frame are submitted separately. Check the corrected boundary and following view against straight delivery, not against each other alone. Seat 2 should report depth 1; seat 1 knows its release and should report 0. Both straight depths should be 0. Verify 182 confirmed rows, identical HUD and rectangle SHA-256 for the release runs, and **different HUD** for held input. Each digest wraps onto a second line. Record build and ROM digests too. The hashes compare spectator commands, not the underlined local views or GPU pixels. Keep visible, input, audio and teardown checks separate from the offscreen tests below.
 
@@ -230,7 +233,7 @@ On a complete, successful `rects` or `texture` run, compare `peer.hud_trace` alo
 
 The host hashes each confirmed spectator HUD as it is drawn. At 4 units per quad and 40,000 draw units per view, 10,000 quads is an upper bound before other work. Each list uses 12 header bytes, 8 more for an optional transition and at most 60 bytes per quad. No stored HUD history or network bytes. At 65,535 ticks the compact HUD field costs at most 121 bytes including its comma. The 64 KiB report cap still applies.
 
-The ordinary workspace test `peer_hud::confirmed_round` exports the two-point [round](../examples/pickup/round.luau) at distance 60. Over 182 ticks both held gives 2–0; releasing slot 1 on tick 179 gives 0–2. Both hash 182 empty rectangle arrays. Compare HUD hashes across owners and delivery schedules, then change only the winning digit at fixed input. On a graphics host run `cargo test --locked --release -p ax-core --test direct_peer peer_hud -- --include-ignored --nocapture --test-threads=1` to include distance 2 with the same ROM. The wrong prediction at tick 5 must match the held control; the corrected and next frames must match straight delivery on that host.
+The ordinary workspace test `peer_hud::confirmed_round` exports the two-point [round](../examples/pickup/round.luau) at distance 60 with `first_to=1`. Over 182 ticks both held gives 2–0; releasing slot 1 on tick 179 gives 0–2. Both hash 182 empty rectangle arrays. Compare HUD hashes across owners and delivery schedules, then change only the winning digit at fixed input. On a graphics host run `cargo test --locked --release -p ax-core --test direct_peer peer_hud -- --include-ignored --nocapture --test-threads=1` to include distance 2 with the same ROM. The wrong prediction at tick 5 must match the held control; the corrected and next frames must match straight delivery on that host.
 
 ## Offscreen rollback check (#74)
 

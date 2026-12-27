@@ -634,7 +634,7 @@ fn inspect_moved_round_without_a_session() {
     );
     c.put(
         "session.json",
-        SESSION.replace("distance\":2", "distance\":1"),
+        SESSION.replace("distance\":2", "distance\":1,\"first_to\":1"),
     );
     c.put("move.json", SCHEMA);
     c.put("both.bin", script(b"PPHHHHRR"));

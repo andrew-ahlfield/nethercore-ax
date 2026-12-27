@@ -32,6 +32,9 @@ const BUTTONS: [Key; 14] = [
     Key::View,
 ];
 
+// Position of Menu (Start on most pads) in BUTTONS and the saved profile.
+const MENU: u8 = 12;
+
 pub(super) fn button(i: usize) -> Option<(u16, &'static str)> {
     let code = match i {
         14 => Button::PAD_LT,
@@ -235,6 +238,7 @@ impl<Id: Copy + Eq> Seats<Id> {
             match previous {
                 None => self.push(ns, Event::ButtonState(button, down))?,
                 Some(old) if old.buttons.contains(code) != down => {
+                    self.restart |= down && code == Key::Menu && !self.layout.uses_pad(MENU);
                     self.push(ns, Event::Button(button, down))?
                 }
                 _ => {}
@@ -244,6 +248,11 @@ impl<Id: Copy + Eq> Seats<Id> {
             self.push(ns, Event::Pad(device, now.axes))?;
         }
         Ok(())
+    }
+
+    /// Take a fresh Start press that no player has bound to the game.
+    pub fn take_restart(&mut self) -> bool {
+        std::mem::take(&mut self.restart)
     }
 
     pub fn poll_pads(&mut self, ns: u64) -> Result<()> {

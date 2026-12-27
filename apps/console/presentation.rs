@@ -3263,6 +3263,10 @@ impl ApplicationHandler for Host<'_> {
                     return;
                 }
             };
+            if offline.reset {
+                events.exit();
+                return;
+            }
             events.set_control_flow(ControlFlow::WaitUntil(begin + wait));
             let ran = offline.game.frame() - tick;
             if let Some(monitor) = &scene.monitor

@@ -1,12 +1,15 @@
 --@import hit beam
 -- Each pilot steers with drive, aims independently and taps fire to tag
 -- the other pilot. Holding guard blocks both incoming and outgoing shots.
+-- First to five tags wins. If both reach five on the same tick, play on.
+local goal = 5
+local pause = 90 -- ticks to show the shot before the next round
 local rails = {
     {"box",1,1,{3,11},{157,14}}, {"box",2,1,{3,122},{157,125}},
     {"box",3,1,{3,14},{6,122}}, {"box",4,1,{154,14},{157,122}}
 }
 local s = {x={40,120}, y={64,64}, dx={1,-1}, dy={0,0},
-           score={0,0}, shots={0,0}, guard={}, flash={0,0}, path={}, rail={0,0}}
+           score={0,0}, shots={0,0}, guard={}, flash={0,0}, path={}, rail={0,0}, rest=0}
 
 -- One listener per pilot. Each Console uses its first local pilot,
 -- even on a shared screen. Keep the ears in place as the last shot decays.
@@ -16,8 +19,20 @@ local function listen()
     end
 end
 
+local function respawn()
+    s.x, s.y = {40,120}, {64,64}
+    s.dx, s.dy = {1,-1}, {0,0}
+    s.guard, s.flash = {}, {0,0}
+end
+
 local function update()
     if s.finished then listen() return end
+    if s.rest > 0 then
+        s.rest -= 1
+        if s.rest == 0 then respawn() end
+        listen()
+        return
+    end
     -- Resolve both movements before either shot. Positive stick Y points up.
     for i = 1, 2 do
         local input = ax.input(i)
@@ -49,12 +64,15 @@ local function update()
             end
             if tagged and not s.guard[other] then
                 ax.sound(300+i, "hit", {position={s.x[other],s.y[other],0}, distance=64, gain=0.3})
-                s.score[i] = 1
-                s.finished = true
+                s.score[i] += 1
+                s.rest = pause
             end
         end
     end
-    if s.finished then ax.finish_match({scores=s.score}) end
+    if s.rest > 0 and s.score[1] ~= s.score[2] and math.max(s.score[1], s.score[2]) >= goal then
+        s.finished = true
+        ax.finish_match({scores=s.score})
+    end
 end
 
 local function box(x, y, w, h, color)
@@ -75,7 +93,7 @@ local function draw()
     for i = 1, 2 do
         local x, y = state.x[i], state.y[i]
         local color = if i == 1 then 0x43f6dfff else 0xffad45ff
-        ax.text(1, if state.score[i] == 1 then "1" else "0", if i == 1 then 60 else 94, 0, color)
+        ax.text(1, tostring(state.score[i]), if i == 1 then 60 else 94, 0, color)
         if state.guard[i] then box(x-6,y-6,12,12,0xffffffff) end
         box(x-4,y-4,8,8,color)
         box(x-2,y-2,4,4,0x071021ff)
@@ -95,6 +113,10 @@ local function draw()
                 box(x+j*2*state.dx[i]-1, y+j*2*state.dy[i]-1, 2,2,color)
             end
         end
+    end
+    if state.finished then
+        local won = if state.score[1] > state.score[2] then 1 else 2
+        ax.text(2, "P"..won.." WINS", 52, 100, if won == 1 then 0x43f6dfff else 0xffad45ff)
     end
 end
 return {init=function() end, update=update, draw=draw, sample=s}

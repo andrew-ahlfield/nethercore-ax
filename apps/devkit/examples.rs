@@ -61,7 +61,7 @@ pub const EXAMPLES: &[Example] = &[
     Example {
         name: "pickup",
         capability: "Local play",
-        description: "Focus the game window. Hold Space (1) or right mouse (2) to race. A pickup scores one point. Release both, press together, release to restart.",
+        description: "Focus the game window. Hold Space (1) or right mouse (2) to race. Release both for the next race. First to 5 wins. For a rematch, press together, then release.",
         window: true,
         files: &[
             ("ax.toml", include_bytes!("../../examples/pickup/ax.toml")),
@@ -210,7 +210,7 @@ pub const EXAMPLES: &[Example] = &[
     Example {
         name: "pulse",
         capability: "Inputs",
-        description: "Pulse. P1 WASD to steer, arrows to aim, Space to fire, E to guard. P2 pad sticks, South and East. Test dodge or bank. Hear the engine move and the shot ring off the rail.",
+        description: "Pulse. P1 WASD to steer, arrows to aim, Space to fire, E to guard. P2 pad sticks, South and East. First to 5 tags wins. Test dodge or bank. Hear the engine move and the shot ring off the rail.",
         window: cfg!(desktop),
         files: &[
             ("ax.toml", include_bytes!("../../examples/pulse/ax.toml")),

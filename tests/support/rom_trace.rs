@@ -90,6 +90,10 @@ fn pickup_round_buttons() {
         PROJECT,
         include_str!("../../examples/pickup/round.luau"),
     );
+    c.put(
+        "session.json",
+        SESSION.replace("distance\":2", "distance\":2,\"first_to\":1"),
+    );
     println!("DevKit {}", hash(DEVKIT));
     // Six held ticks reach the pickup. Release seat one a tick early to lose the tie.
     for (name, finish, mut want) in [

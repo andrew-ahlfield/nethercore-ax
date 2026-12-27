@@ -35,7 +35,7 @@ Start-Process .\ax-devkit.exe -ArgumentList 'copy pickup mine' -Wait -PassThru
 Move-Item mine moved
 ```
 
-`try` copies, builds and runs the project. For the 30-second [race](#race-for-one-pickup), focus the window with the pointer inside and both controls up. Hold Space or the right mouse button to win one point. Release both, press together, then release to restart. For a nonvisual CPU example, use `try queries sensor` as the argument list. Look for scores 126 and 3 after 14 neutral ticks in `sensor/receipt/report.json`.
+`try` copies, builds and runs the project. For the 30-second [race](#race-for-one-pickup), focus the window with the pointer inside and both controls up. Hold Space or the right mouse button to win a point. Release both to start the next race. First to five wins. For a rematch, press together, then release. For a nonvisual CPU example, use `try queries sensor` as the argument list. Look for scores 126 and 3 after 14 neutral ticks in `sensor/receipt/report.json`.
 
 The editable project includes `ax.toml`, [round.luau](../examples/pickup/round.luau) as `main.luau`, `mesh.json` and an optional [session.json](../examples/pickup/session.json) for scripted runs. Without that file, DevKit validation, check, play, tests and Workshop previews use the first smallest layout in ROM order, seed 0, empty saves and the cartridge's default parameters. DevKit stages the settings only in the run folder. An invalid file still fails. Keep the example's session to reproduce its specific seed and teams. Ordinary Console Play chooses a fresh seed.
 
@@ -80,7 +80,7 @@ Contributors: [verify a fresh installation](#check-the-distribution) without cop
 2. In **Scene**, save changes first. For a Luau edit, save `main.luau` in your IDE and reopen **Source** to read it. Workshop keeps the saved snapshot on the host and shows a page at a time. **Check** runs the saved project for 14 ticks with neutral inputs. **Run saved** launches a separate Console. Stop it before exporting.
 3. Choose **Export** in **Scene** or **Assets**. Wait for any asset refresh to finish or cancel it. Enter a file name such as `race.axrom` in DevKit’s working folder (the same name rules as Duplicate, including the extension in the 128 bytes). Press Enter. If the file exists, check the full name and choose **Replace**. Escape cancels before publication. A completed replacement cannot be undone.
 4. Check the byte count and compiler report. Only a successful export publishes a ROM. On failure, correct the reported source or choose another destination and retry. For a changed `ax.toml`, reopen the project first. No session or project files are bundled beside the ROM.
-5. Move only `race.axrom` to the player. Open it with Console and choose **Play locally** or customize **Advanced → Match settings**. For Pickup, export an untouched copy, then change `local reward = 1` to `local reward = 2` in the duplicate and export under a second name. Compare the winner’s points in both ROMs with the same session and controls.
+5. Move only `race.axrom` to the player. Open it with Console and choose **Play locally** or customize **Advanced → Match settings**. For Pickup, export an untouched copy, then change `local reward = 1` to `local reward = 2` in the duplicate and export under a second name. Compare the points for each race in both ROMs with the same session and controls.
 
 During **Refresh** and **Export**, Workshop keeps the last good preview while it checks saved files and prepares one model at a time for display. You can cancel until the final swap. If you change a file during import, refresh again. On storage without reliable file versions, the final check can take longer because Workshop reads the files again.
 
@@ -116,7 +116,7 @@ Scripted runs and previews leave local profiles alone. An `.axr` recording inclu
 
 Open the ROM in Console and choose **Play locally**. P1 starts with profile 1, P2 with profile 2, and so on. To change seats, open **Local progress**, choose a player, then **Change profile or swap players**. Console remembers the assignments for this build. Changing a controller or name leaves progress alone. **Restore default assignments** puts the profiles back in order.
 
-For a quick test, [export Pickup](first-duel.md#3-move-the-rom-and-replay-the-late-release), win a round and press F5. The score resets and the winner keeps a mark below it. Return to setup, swap profiles and play again. The mark should follow the winner. Only the game can request a save or clear during play. F5 and return finish pending writes. Playing a custom session locally, running a preview or watching a replay leaves local saves alone.
+For a quick test, [export Pickup](first-duel.md#3-move-the-rom-and-replay-the-late-release), win a match and press F5. The score resets and the winner keeps a mark below it. Return to setup, swap profiles and play again. The mark should follow the winner. Only the game can request a save or clear during play. F5 and return finish pending writes. Playing a custom session locally, running a preview or watching a replay leaves local saves alone.
 
 **Play with friends** in the standalone Console shares each local player’s entire save for this game with everyone in the room, even when the host uses custom match settings. Only accept invites from people you trust. **Play once** skips adding the game to your library. It still loads and saves progress.
 
@@ -132,9 +132,9 @@ Choose a game in **My games** or open its `.axrom`. Console starts with the smal
 
 For couch play, **Change players on this PC** lists the sizes you can play locally. Selecting a size picks the first eligible layout in cartridge order. Choosing your current local size preserves your match settings. From an online-only mode you can switch to a local mode with the same number of players. Use **Controls** to check local assignments.
 
-To set up a specific match, open **Advanced → Match settings**. Choose **Mode**, then **Players**. Options with a single choice are fixed. In **Team assignments**, select two players to swap their teams without changing team sizes. Each fresh selection gets a new seed. You can set it to any number from 0 to 65535. **F5** restarts with the same settings.
+To set up a specific match, open **Advanced → Match settings**. Choose **Mode**, then **Players**. Options with a single choice are fixed. In **Team assignments**, select two players to swap their teams without changing team sizes. Each fresh selection gets a new seed. You can set it to any number from 0 to 65535. **F5** restarts with the same settings. On a gamepad, press **Start** (Menu) after the match has a result to do the same. Before that, and online, Start does nothing. A game or player that binds the button keeps it.
 
-Open **Game parameters** to change a starting value. **Add by name** works with games that document a setting without declaring a default. Type or paste its exact name, then an integer. **Ctrl+V** replaces the focused value. For Pickup, try `spawn_distance` set to 20 and compare the shorter race. Console can check the name and integer format. Only the game knows which values make sense. Restore a default or remove a custom key from its edit page. Use **Back** to return to **Play locally** with the changes applied. In a private playtest, the host supplies the settings and guests can review them before accepting.
+Open **Game parameters** to change a starting value. **Add by name** works with games that document a setting without declaring a default. Type or paste its exact name, then an integer. **Ctrl+V** replaces the focused value. For Pickup, try `spawn_distance` set to 20 and compare the shorter race. Set `first_to` from 1 to 9 to change the points needed to win (five by default). Console can check the name and integer format. Only the game knows which values make sense. Restore a default or remove a custom key from its edit page. Use **Back** to return to **Play locally** with the changes applied. In a private playtest, the host supplies the settings and guests can review them before accepting.
 
 If your game needs parameters, put its ordinary starting values in `ax.toml` before the first table. For example, Pickup declares `default_params = { spawn_distance = 60 }`. An equivalent `[default_params]` table works too. Use up to 32 parameter IDs with signed 32-bit integer values. A custom session in **Advanced**, a scripted run or a replay can override individual keys, including setting one to zero. The merged set must fit the same 32 keys. Inspect the export with `ax-devkit inspect rom game.axrom` to see its defaults. Only these declared values ship. A test session beside the ROM is never loaded automatically.
 
@@ -220,22 +220,22 @@ ax-devkit copy pickup race
 ax-devkit test race
 ```
 
-Open `race/main.luau`. This is the [playable round](../examples/pickup/round.luau) with one [move button](luau-reference.md#read-actions-in-update) per seat. With seed 2, each player starts 60 pixels from the pickup. Each pixel takes three held ticks. In `tie` both arrive on tick **179**, counting from zero. Seat one wins **1–0**. In `second` only seat two moves and wins **0–1**.
+Open `race/main.luau`. This is the [playable round](../examples/pickup/round.luau) with one [move button](luau-reference.md#read-actions-in-update) per seat. With seed 2, each player starts 60 pixels from the pickup. Each pixel takes three held ticks. First to five points wins. In `tie` both first arrive on tick **179**, counting from zero, and seat one takes all five races to win **5–0** at 903. In `second` only seat two moves and wins **0–5**.
 
 DevKit prints the test folder. Enter it to run the exported ROM directly. Console only needs the files in this folder. Use a fresh name after `--out` each time.
 
 ```sh
-ax-console run game.axrom --session session.json --ticks 180 --input-schema schema.json --inputs inputs-0.bin --expect expect-0.json --out tie
-ax-console run game.axrom --session session.json --ticks 180 --input-schema schema.json --inputs inputs-0.bin --paced --out paced
-ax-console run game.axrom --session session.json --ticks 180 --neutral --out neutral
-ax-console run game.axrom --replay case-2.axr --inspect confirmed:179 --watch score.2 --out contact
+ax-console run game.axrom --session session.json --ticks 904 --input-schema schema.json --inputs inputs-0.bin --expect expect-0.json --out tie
+ax-console run game.axrom --session session.json --ticks 904 --input-schema schema.json --inputs inputs-0.bin --paced --out paced
+ax-console run game.axrom --session session.json --ticks 904 --neutral --out neutral
+ax-console run game.axrom --replay case-2.axr --inspect confirmed:903 --watch score.2 --out contact
 ```
 
-In each of the first three folders, open `report.json`. Look for `forward` 180 and `last_confirmed` 179. The first two show the same 1–0 result. `--paced` runs at 120 ticks per second. With neutral inputs the players stand still and `result` is null. The last command replays `late`, where a release at 179 changes the winner. In `contact/report.json`, `inspection.value` is 1 and the score is 0–1.
+In each of the first three folders, open `report.json`. Look for `forward` 904 and `last_confirmed` 903. The first two show the same 5–0 result. `--paced` runs at 120 ticks per second. With neutral inputs the players stand still and `result` is null. The last command replays `late`, where a release at 903 changes the winner of the last race. In `contact/report.json`, `inspection.value` is 5 and the score is 0–5.
 
 To check an input error, copy `schema.json` to `wrong.json` in a test folder. In the copy change `move` to `fire`. Repeat the tie command, substituting `wrong.json` for `schema.json` and `refused` for the output name. Expect exit 2 with `schema_mismatch` at `actions[0].name` before the first tick.
 
-Return to the folder containing `race`. Rename the test folder first if you want to keep it. Follow [Change Pickup’s reward](first-duel.md#2-make-the-test-fail-then-recover) from step 2 to catch a deliberate **2–0** failure, restore the original rule and move just the ROM and recording.
+Return to the folder containing `race`. Rename the test folder first if you want to keep it. Follow [Change Pickup’s reward](first-duel.md#2-make-the-test-fail-then-recover) from step 2 to catch a deliberate **6–0** failure, restore the original rule and move just the ROM and recording.
 
 For an independent asset edit, change the tip’s Z in [race/mesh.json](../examples/pickup/mesh.json) from 0.25 to 0.5. From the parent of `race`, run `ax-devkit test race --scenario tie`. In `case-0/report.json`, `identity.mesh` shows a different maximum Z and geometry hash. The mesh ID and score stay the same.
 
@@ -280,10 +280,10 @@ For a completed or failed update, `report.json` shows the highest work charged i
 In the full [Pickup test folder](#try-the-pickup-duel), run the second scenario with `draw` to record a frame after the final confirmed update, once per local slot in order.
 
 ```sh
-ax-console draw game.axrom --session session.json --ticks 180 --input-schema schema.json --inputs inputs-1.bin --out views
+ax-console draw game.axrom --session session.json --ticks 904 --input-schema schema.json --inputs inputs-1.bin --out views
 ```
 
-In `views/report.json`, seat two wins 0–1 at tick 179. The `views` array has slots 1 and 2. Both `rects` arrays are empty because Pickup uses sprites and text. Check the `sprite` and `text` charges in `limits.draw_breakdown` or [capture the winning frame](#reproduce-a-late-pickup-release) with Vulkan.
+In `views/report.json`, seat two wins 0–5 at tick 903. The `views` array has slots 1 and 2. Both `rects` arrays are empty because Pickup uses sprites and text. Check the `sprite` and `text` charges in `limits.draw_breakdown` or [capture the winning frame](#reproduce-a-late-pickup-release) with Vulkan.
 
 The [playable round](../examples/pickup/round.luau) exposes its gameplay table as `sample`. Only during `draw()` does `ax.view()` return a read-only view with that recursively frozen sample and the current [view selection](#local-views). `ax.rect(x, y, width, height, rgb)` copies integer view-local coordinates, positive dimensions and an opaque RGB24 color. The development recorder allows 32 rectangles per view and up to 16 views to bound work and fit the receipt. A failed view discards the frame.
 
@@ -323,9 +323,9 @@ With matching DevKit and Console on PATH and a desktop display, try Pickup’s l
 In the printed test folder, play the recording or watch the same inputs and delivery plan from seat two.
 
     ax-console window game.axrom --replay case-2.axr --out watched
-    ax-console window game.axrom --session session.json --ticks 183 --input-schema schema.json --inputs inputs-2.bin --expect expect-2.json --record case-2.json --local-slots 2 --out watched-plan
+    ax-console window game.axrom --session session.json --ticks 907 --input-schema schema.json --inputs inputs-2.bin --expect expect-2.json --record case-2.json --local-slots 2 --out watched-plan
 
-Player two wins at tick 179 and the players reset at 181. The win is brief. Check `result` in `watched/report.json` or [inspect a specific tick](#reproduce-a-late-pickup-release). Both commands play once and close automatically. The second also writes `watched-plan/run.axr`. To hear music, run `ax-devkit copy cue band` and `ax-devkit test band --scenario encore` from a fresh directory. Inside that test folder use `ax-console window game.axrom --replay case-0.axr --out concert`.
+Player two wins at tick 903 and the players reset at 905. The win is brief. Check `result` in `watched/report.json` or [inspect a specific tick](#reproduce-a-late-pickup-release). Both commands play once and close automatically. The second also writes `watched-plan/run.axr`. To hear music, run `ax-devkit copy cue band` and `ax-devkit test band --scenario encore` from a fresh directory. Inside that test folder use `ax-console window game.axrom --replay case-0.axr --out concert`.
 
 - Use the original ROM and exact Console executable that recorded the match. Playback keeps the recorded inputs, delivery schedule, checks and CPU identity. It requires no live player controls. On a plan, `--paced` records the same pacing flag as `run --paced`. A window always plays in real time. By default the first four seats, or the whole roster if smaller, are local for viewing. The game chooses shared or split views. Use `--local-slots 1,3` for selected players or `--spectator` for a spectator view. The first selected player is the listener.
 - Pictures and sound follow the confirmed 120 Hz timeline. Stalls and repeated updates add no time. A slower display skips intermediate pictures. `graphics.playback` reports local slots (empty for spectator) and elapsed microseconds from the first presentation through audio drain. `graphics.last_frame` includes the last tick and submission count. Check `audio.device` for drops and underruns when a device is available.
@@ -428,7 +428,7 @@ Workshop and `ax-devkit test` create a fresh `ax-test-*` folder in the working d
 
 AX leaves edited sets, added files and folders without an ownership stamp alone. If two runs finish together or Workshop still offers a replay, both folders can stay until the next test. Console's explicit `--out` folders remain yours.
 
-For a complete mismatch, choose **Replay failure**. Console replays the checked recording or repeats the same scripted case when there is no recording. Use **Reload** after changing source, assets, session or `tests.json`; reopen the project after external `ax.toml` changes. For example, change `late`'s `from` from 179 to 178 in Pickup, reload and run `late`. Replay the tick 182 mismatch (expected `max_depth` 2, actual 1), restore 179, reload and rerun. The commands below use the same CPU tests.
+For a complete mismatch, choose **Replay failure**. Console replays the checked recording or repeats the same scripted case when there is no recording. Use **Reload** after changing source, assets, session or `tests.json`; reopen the project after external `ax.toml` changes. For example, change `late`'s `from` from 903 to 902 in Pickup, reload and run `late`. Replay the tick 906 mismatch (expected `max_depth` 2, actual 1), restore 903, reload and rerun. The commands below use the same CPU tests.
 
 From a writable folder with the paired applications on PATH, run `ax-devkit copy pickup race`, then `ax-devkit test race` or `ax-devkit test race --scenario tie`. For Queries use `ax-devkit copy queries sensor` and `ax-devkit test sensor --scenario lanes`. `check` remains a short smoke run. `test` exports once and prints a fresh test folder, the Console replay command for each selected case and its receipt. Run that command inside the folder with a fresh output name. Only Console executes the game. A changed reward in `race/main.luau` should fail `tie`; restore it and rerun the same command.
 
@@ -505,7 +505,7 @@ Try `ax-devkit test race --scenario opening` in the [first duel](first-duel.md).
 
 Run `ax-devkit copy pulse duel` and `ax-devkit test duel --scenario dodge`. [Pulse](../examples/pulse) uses two sticks and two buttons per player. The first pilot dodges a shot with a late turn, then fires back. Console checks the corrected run, its recording and the straight run. In [tests.json](../examples/pulse/tests.json), change `[4,1,"drive",[0,32767]]` to `[4,1,"drive",[0,0]]`. Rerun to see `y.1` at tick 4 change from 56 to 58. Restore the original row and rerun. This scripted test does not require live device bindings.
 
-For a bank shot, run `ax-devkit test duel --scenario bank --capture` with a Vulkan device. The first pilot fires up and right on tick 1. [The beam](../examples/pulse/beam.luau) asks for the nearest [rail normal](collision-queries.md), reflects the aim in Luau and tests the opponent up to the next wall. After 12 corrected updates, check the lit top rail, both legs of the shot and the 1–0 score. Change the aim from `[16000,20000]` to `[0,20000]` to miss. Restore it and run `ax-devkit test duel` to include two simultaneous bank shots in `crossfire`.
+For a bank shot, run `ax-devkit test duel --scenario bank --capture` with a Vulkan device. The first pilot fires up and right on tick 1. [The beam](../examples/pulse/beam.luau) asks for the nearest [rail normal](collision-queries.md), reflects the aim in Luau and tests the opponent up to the next wall. The first pilot to five tags wins. After 12 corrected updates, check the lit top rail, both legs of the shot and the 1–0 score. Change the aim from `[16000,20000]` to `[0,20000]` to miss. Restore it and run `ax-devkit test duel` to include two simultaneous bank shots in `crossfire`.
 
 DevKit uses the ordered actions compiled from `ax.toml`. List just the buttons in `buttons`, in their relative declaration order, or use `[]` for none. The first button has mask 1, the second 2, and so on. Start with `held`. Each optional `changes` row is `[tick, [maskForSlot1, maskForSlot2, ...]]` and replaces all masks on that tick. Use strictly increasing ticks after 0. DevKit derives press and release edges.
 
@@ -532,7 +532,7 @@ In `Game/frames.json` change the initial green `[0, 188, 0, 255]` to cyan `[0, 1
 To add checks to another project, set `"frames": "frames.json"` on each captured [scenario](../examples/frames/tests.json). Name a regular file directly in the project with a portable filename. Start with a [Console request](#capture-confirmed-frames-without-a-window) such as the one below. On a Pickup copy, save this as `frames.json` and run `ax-devkit test p --scenario late --capture`. Open `case-2/frame-1.png` in the printed folder or choose **View** in Workshop. The report counts captured frames and frames with reference pixels separately.
 
 ```json
-{"version":1,"profile":"vulkan","view":"spectator","size":[320,180],"frames":[{"at":"confirmed:179","pixels":[]}]}
+{"version":1,"profile":"vulkan","view":"spectator","size":[320,180],"frames":[{"at":"confirmed:903","pixels":[]}]}
 ```
 
 Omit `pixels` or use an empty list to inspect a frame before choosing landmarks. AX still verifies the published picture and compares corrected and on-time play when a correction is available. Add pixel checks for colors the game should display. **Compare** shows the first mismatch, otherwise the first checked point. A scenario can also include a [mix plan](#check-the-game-mix).
@@ -547,15 +547,15 @@ From a fresh writable directory with the matching pair on PATH:
     ax-devkit check race smoke
     ax-devkit test race --scenario late
 
-To check the prompts too, use `ax-devkit test race --capture --scenario late`. Keep `software-vulkan` in [race/frames.json](../examples/pickup/frames.json) for a software adapter or change it to `vulkan` to allow hardware. Only `late` declares frames. In slot 2 at 160×128, expect the white pickup at (80,64) initially and through the last approach sample (178). At 179 it disappears: the winner border (101,7), local underline (101,31) and release arrow (54,90) are white. At 180 the plus (80,107) replaces the arrow. At 181 the pickup and arrow return without the border; at 182 only the pickup remains among those four changing cues. The streak below P2 at (107,37) changes from background at 178 to gold at 179 and remains gold at 181. P1 has no mark. The checks allow one code of rounding for gold and require exact white and background away from edges.
+To check the prompts too, use `ax-devkit test race --capture --scenario late`. Keep `software-vulkan` in [race/frames.json](../examples/pickup/frames.json) for a software adapter or change it to `vulkan` to allow hardware. Only `late` declares frames. In slot 2 at 160×128, expect the white pickup at (80,64) initially and through the last approach sample (902). At 903 it disappears: the winner border (101,7), local underline (101,31) and release arrow (54,90) are white. At 904 the plus (80,107) replaces the arrow. At 905 the pickup and arrow return without the border; at 906 only the pickup remains among those four changing cues. The streak below P2 at (107,37) changes from background at 902 to gold at 903 and remains gold at 905. P1 has no mark. The checks allow one code of rounding for gold and require exact white and background away from edges.
 
-In `race/main.luau` change `box(75, 106, 10, 2, white)` to use `black`. The CPU test still passes; capture should fail at 180. Restore the bar and repeat.
+In `race/main.luau` change `box(75, 106, 10, 2, white)` to use `black`. The CPU test still passes; capture should fail at 904. Restore the bar and repeat.
 
 Inside the printed test folder, use fresh output names:
 
-    ax-console run game.axrom --session session.json --ticks 183 --input-schema schema.json --inputs inputs-2.bin --expect expect-2.json --record case-2.json --out recorded
-    ax-console run game.axrom --replay case-2.axr --inspect confirmed:179 --watch score.2 --out contact
-    ax-console run game.axrom --replay case-2.axr --inspect confirmed:179 --watch x.2 --out position
+    ax-console run game.axrom --session session.json --ticks 907 --input-schema schema.json --inputs inputs-2.bin --expect expect-2.json --record case-2.json --out recorded
+    ax-console run game.axrom --replay case-2.axr --inspect confirmed:903 --watch score.2 --out contact
+    ax-console run game.axrom --replay case-2.axr --inspect confirmed:903 --watch x.2 --out position
     ax-console run game.axrom --replay case-2.axr --inspect initial --watch x.1 --out start
     ax-console run game.axrom --replay case-2.axr --out reproduced
 
@@ -565,13 +565,13 @@ Inside the printed test folder, use fresh output names:
 
 **Sending a replay.** Keep the original ROM and exact Console executable. Before init, a mismatch reports the conflicting fields. Compare `player_sha256` with `ax-console --version`. Windows and Linux have different executables even from the same revision. To compare those builds, run the same project test on both and compare confirmed traces. Changes to Luau source bytes, including line endings, can change both `rules_sha256` and `rom_sha256`.
 
-Seed 2, 120 Hz, two seats, no starting progress. Both hold through tick 178 (x = 79,81). Withhold seat one's release at 179: held prediction would award it the tie. Stall at next tick 181; deliver 179–181 before attempt 182 (zero based). Restore before 179 and repeat two updates. Seat two wins 0:1 at 179. Release seat two at 180 so both buttons are up, press together at 181 to reset positions to 20,140 and scores to 0:0, then release. Seat two keeps one streak mark and the confirmed finish remains. Expect 183 forward, 184 attempts, one stall, one restore, depth two. The scheduled replay and straight run must match every corrected row (`trace_sha256`); the latter has no rollback or stalls.
+Seed 2, 120 Hz, two seats, no starting progress. Seat two takes the first four races alone. In the fifth both hold through tick 902 (x = 79,81). Withhold seat one's release at 903: held prediction would award it the tie. Stall at next tick 905; deliver 903–905 before attempt 906 (zero based). Restore before 903 and repeat two updates. Seat two wins 0:5 at 903. Release seat two at 904 so both buttons are up, press together at 905 to reset positions to 20,140 and scores to 0:0, then release. Seat two keeps one streak mark and the confirmed finish remains. Expect 907 forward, 908 attempts, one stall, one restore, depth two. The scheduled replay and straight run must match every corrected row (`trace_sha256`); the latter has no rollback or stalls.
 
-For a negative control change the first value in the tick 181 check to 21 in `race/tests.json`. Rerun `test race --scenario late`: expect exit 1, `x.1` expected 21, actual 20. Copy only `game.axrom` and `case-2.axr` from that new test folder to an empty directory and repeat the last Console command there. Restore 20 and rerun the test. For faults or timeouts rerun the printed original command with its inputs; no unfinished recording is published.
+For a negative control change the first value in the tick 905 check to 21 in `race/tests.json`. Rerun `test race --scenario late`: expect exit 1, `x.1` expected 21, actual 20. Copy only `game.axrom` and `case-2.axr` from that new test folder to an empty directory and repeat the last Console command there. Restore 20 and rerun the test. For faults or timeouts rerun the printed original command with its inputs; no unfinished recording is published.
 
 To add a case to another button project, use increasing `changes` pairs `[tick, held_masks]`; DevKit derives press/release edges. For delayed play use at least two players. Inside `replay`, name a one-based `remote` seat, first delayed tick `from`, positive restore `depth` and `stalls`. The other seats are local. `from` and `stalls` default to zero.
 
-To test longer delays, copy Pickup, keep the `late` inputs and checks and change its `ticks` to 199. At 120 Hz use `"depth":12,"stalls":0` for 100 ms or `"depth":17,"stalls":1` for 150 ms. Run `ax-devkit test p --scenario late` after each edit. Both must show seat two scoring at 179, reset at 181 and the same confirmed trace through tick 198. If the first delayed sample equals the prediction, the actual correction can be shorter. Console reports that mismatch.
+To test longer delays, copy Pickup, keep the `late` inputs and checks and change its `ticks` to 923. At 120 Hz use `"depth":12,"stalls":0` for 100 ms or `"depth":17,"stalls":1` for 150 ms. Run `ax-devkit test p --scenario late` after each edit. Both must show seat two scoring at 903, reset at 905 and the same confirmed trace through tick 922. If the first delayed sample equals the prediction, the actual correction can be shorter. Console reports that mismatch.
 
 DevKit selects the GGRS prediction window from the schedule. After the first confirmed tick it includes that tick, so depth can reach 17 with the existing 18-tick window. From tick zero it can reach 18. At tick zero a one-update delay needs zero stalls because the input producer needs at least a two-tick window. Recordings, replays and straight controls use the same window. Direct Console plans can specify `prediction_window` from 2 through 18. Omitting it retains the three-tick default. The receipt records the actual window under `identity`.
 
@@ -735,7 +735,7 @@ ax-devkit play race mouse | Out-Host
 
 The 120 Hz clock runs for 30 seconds including unfocused time. Focus the window with the pointer inside. The title shows seat assignments, held state and the number of ticks with a press. Closing early aborts the recording.
 
-1. In `keyboard`, hold only **Space** until the first score. In `mouse`, hold only the **physical right mouse button**. Each race takes 180 held ticks (1.5 seconds). Expect `result.outcome.values` of `{"1":1,"2":0}` and `{"1":0,"2":1}` respectively. Only the first confirmed score counts. Shorter taps can register both edges without moving.
+1. In `keyboard`, hold only **Space** until the first score, then release it and repeat until the match ends. In `mouse`, hold only the **physical right mouse button**. Each race takes 180 held ticks (1.5 seconds). First to five points wins. Expect `result.outcome.values` of `{"1":5,"2":0}` and `{"1":0,"2":5}` respectively. Only the first match result counts. Shorter taps can register both edges without moving.
 2. Hold both, then release Space. With only the right button down, press **F2** to move the mouse from slot 2 to slot 1 at the next tick boundary. Both slots should be up until you release and press right again. Space stays on slot 1. On slot 1 either control can hold the action. Repeat the held-right transfer with Space up to return the mouse to slot 2.
 3. Return to split controls. With Space down, switch focus to a safe window and back without releasing it. Both actions should be up. A fresh right click works immediately; Space must go up before it can press again.
 4. Only with a safely removable mouse and a way to restore focus, hold both and unplug that mouse. Only slot 2 releases. Press F8 while disconnected. Reconnect with right held: slot 2 must remain up before and after pressing F8 again. Release right, then press it once; only now should slot 2 fire. Also try a fresh run with right already down on first focus: unplug before releasing it, reconnect with right up, press F8, then check that the first right press works. Use a new output name for each extra run.
@@ -815,14 +815,14 @@ The [request](../examples/frames/frames.json) draws slot 2 at 324×256. `picture
 To save a screenshot from an existing recording, use the original Console, matching ROM and `.axr`. For the [late Pickup finish](#try-the-pickup-duel), save this as `frame.json` beside `game.axrom` and `case-2.axr`. You can leave the session, inputs, schema and schedule behind.
 
 ```json
-{"version":1,"profile":"vulkan","view":"spectator","size":[320,180],"frames":[{"at":"confirmed:179","pixels":[]}]}
+{"version":1,"profile":"vulkan","view":"spectator","size":[320,180],"frames":[{"at":"confirmed:903","pixels":[]}]}
 ```
 
 ```sh
 ax-console run game.axrom --replay case-2.axr --frames frame.json --out seen
 ```
 
-Open `seen/frame-1.png` for the 0–1 finish. In `seen/report.json`, `identity.rom_sha256` identifies the game, `replay_sha256` identifies the exact recording and `capture.sha256` identifies the request. Each image in `artifacts` lists its tick, view, size and path. To see another angle, change `view` and use a new output directory. Add `--inspect confirmed:179 --watch score.2` to check the score in the same run. Pickup is silent. For a game with audio, such as Cue Desk, you can also pass its `--audio` plan to save the mix with the pictures. Replay picture export runs at full speed by default. For a paced recording, use `--paced` to follow the clock or `--listen` to hear the game as it runs.
+Open `seen/frame-1.png` for the 0–5 finish. In `seen/report.json`, `identity.rom_sha256` identifies the game, `replay_sha256` identifies the exact recording and `capture.sha256` identifies the request. Each image in `artifacts` lists its tick, view, size and path. To see another angle, change `view` and use a new output directory. Add `--inspect confirmed:903 --watch score.2` to check the score in the same run. Pickup is silent. For a game with audio, such as Cue Desk, you can also pass its `--audio` plan to save the mix with the pictures. Replay picture export runs at full speed by default. For a paced recording, use `--paced` to follow the clock or `--listen` to hear the game as it runs.
 
 - Use `--frames FILE` with scripted or neutral inputs, `--record PLAN` or `--replay FILE.axr`. A picture request cannot replace the recorded inputs or timing. Without `--frames`, `run` stays CPU-only. Request v1 is a JSON object. Like mix plans, it can use 256 KiB including whitespace. Console hashes the original file and counts the compact request toward the 64 KiB report. `software-vulkan` requires a CPU adapter; `vulkan` allows any Vulkan adapter. Select `slot:N` (one-based) or `spectator`, and a positive `[width,height]` up to 4096 per axis. One view fills the target; no split-screen crop.
 - Select one or more distinct frames in order. `initial` means after init, before update 0. `confirmed:T` means immediately after update T, using an unpadded decimal tick in the run. Console uses the same corrected checkpoints as playback. It draws each selected frame once after confirmation, even when several ticks confirm together. A stall or redo adds no picture. Use `pixels` to specify `[x,y,[r,g,b,a],tolerance]` samples in top-left target coordinates, byte channels, absolute RGB tolerance in codes and exact alpha.

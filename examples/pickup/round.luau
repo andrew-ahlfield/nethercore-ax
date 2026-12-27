@@ -3,6 +3,9 @@ local reward = 1
 local move = 1
 local distance = ax.session().params.spawn_distance
 assert(distance and distance > 0, "spawn_distance must be positive")
+-- Points to win. Set first_to to 1 for a single race.
+local goal = ax.session().params.first_to or 5
+assert(goal > 0 and goal < 10, "first_to must be 1 through 9")
 local duel = {}
 
 local function reset()
@@ -22,8 +25,9 @@ local function reset()
     end
     duel.x = {duel.pickup - distance, duel.pickup + distance}
     duel.ticks = {0, 0}
-    duel.score = {0, 0}
+    if not duel.score or duel.over then duel.score = {0, 0} end
     duel.winner = nil
+    duel.over = false
 end
 
 local function update()
@@ -31,11 +35,13 @@ local function update()
         -- A release followed by a press in the same tick can end held.
         if (ax.released(1, move) or ax.released(2, move)) and not ax.held(1, move) and not ax.held(2, move) then
             duel.release = false
+            -- The next race starts as soon as both let go.
+            if duel.winner and not duel.over then reset() end
         end
         return
     end
     if duel.winner then
-        -- Both players must opt in after letting go. Consume the chord.
+        -- The match is over. Both players must opt in after letting go. Consume the chord.
         if ax.held(1, move) and ax.held(2, move) and (ax.pressed(1, move) or ax.pressed(2, move)) then
             reset()
             duel.release = true
@@ -54,8 +60,10 @@ local function update()
     for slot = 1, 2 do
         if duel.x[slot] == duel.pickup then
             duel.winner = slot
-            duel.score[slot] = reward
+            duel.score[slot] = math.min(9, duel.score[slot] + reward)
             duel.release = true
+            duel.over = duel.score[slot] >= goal
+            if not duel.over then break end
             duel.streak[slot] = math.min(5, duel.streak[slot] + 1)
             ax.save(slot, "1" .. tostring(duel.streak[slot]))
             local loser = 3 - slot
@@ -74,7 +82,6 @@ end
 
 local white, black = 4294967295, 255
 local colors = {16777215, 4291559679} -- cyan, gold (linear RGBA8)
-local digits = {"0", "1", "2"}
 local function box(x, y, w, h, color)
     ax.sprite(1, 1, 1, 1, 1, x, y, w, h, color)
 end
@@ -96,7 +103,7 @@ local function draw()
         local won = s.winner == slot
         if won then box(left-4, 6, 52, 22, white) end
         token(slot, left+9, 17)
-        ax.text(1, digits[s.score[slot]+1], left+32, 12, if won then black else white)
+        ax.text(1, tostring(s.score[slot]), left+32, 12, if won then black else white)
         if slot == view.slot then box(left-4, 31, 52, 2, white) end
         for i = 1, s.streak[slot] do
             box(left+1 + (i-1)*9, 36, 6, 3, colors[slot])
@@ -110,7 +117,7 @@ local function draw()
         box(s.pickup-7, 62, 14, 4, white)
     end
     if s.release or s.winner then
-        -- Up arrows: release both. Plus: press together to replay.
+        -- Up arrows: release both. Plus: the match is over, press together to replay.
         token(1, 54, 107)
         token(2, 106, 107)
         if s.release then

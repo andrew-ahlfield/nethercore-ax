@@ -210,6 +210,8 @@ def main(root):
     (root / 'two/main.luau').write_bytes(entry.replace(b'local reward = 1', b'local reward = 2'))
     shutil.copyfile(original / 'session.json', play / 'session.json')
     assert json.loads((play / 'session.json').read_bytes()) == dict(SESSION, params={'spawn_distance': 60})
+    # One race decides the match, so each short recording reaches a result.
+    (play / 'session.json').write_text(json.dumps(dict(SESSION, params={'spawn_distance': 60, 'first_to': 1})))
     for name in ('one', 'two'):
         rom = name + '.axrom'
         out = name + '-check'
