@@ -1051,6 +1051,15 @@ fn round_trip() {
 }
 
 impl Launcher<'_> {
+    #[cfg(windows)]
+    pub(crate) fn check_report_keys(&self) {
+        // Check the Luau requests without writing to the system clipboard.
+        for (key, want) in [("F4", "copy_report"), ("Enter", "back")] {
+            let (action, _) = self.dispatch(key, [-1.; 2]).unwrap();
+            assert!(matches!(action, Value::String(s) if s.as_bytes().as_ref()==want.as_bytes()));
+        }
+    }
+
     pub(crate) fn shows(&self, text: &str) -> bool {
         let rows = self.dispatch("paint", [-1.; 2]).unwrap().1.unwrap();
         rows.sequence_values::<Table>()
@@ -1593,14 +1602,18 @@ fn retry_before_publication() {
         fs::write(&recording, [0; 2 * crate::Sample::BYTE_LEN]).unwrap();
         click(&mut menu, start, None);
         assert!(menu.waiting && menu.pending.is_some() && (menu.owner != 0) == invited);
+        let round = &menu.pending.as_ref().unwrap().round;
+        let player = menu.peer_player(Default::default(), round);
+        assert!(player.live.menu.is_none());
+        assert_eq!(player.live.rom, Some(menu.digest));
         assert!(budgets.usage(Pool::Temporary).live > 0 && menu.inspection.is_none());
         fs::remove_file(&recording).unwrap();
         fs::write(&cart, changed.bytes()).unwrap();
         menu.cancel("");
-        assert_eq!(
-            menu.start().err(),
-            Some("Cartridge changed. Open it again.")
-        );
+        assert!(matches!(
+            menu.start(),
+            Err(PlayError::Setup("Cartridge changed. Open it again."))
+        ));
         fs::write(&cart, &original).unwrap();
         assert_eq!(budgets.usage(Pool::Temporary).live, 0);
         crate::ax_compile_worker();
@@ -1618,10 +1631,10 @@ fn retry_before_publication() {
         fs::write(&cart, b"broken").unwrap();
         assert!(menu.start().is_err());
         fs::write(&cart, changed.bytes()).unwrap();
-        assert_eq!(
-            menu.start().err(),
-            Some("Cartridge changed. Open it again.")
-        );
+        assert!(matches!(
+            menu.start(),
+            Err(PlayError::Setup("Cartridge changed. Open it again."))
+        ));
         assert!(menu.inspection.is_none());
         fs::write(&cart, &original).unwrap();
         assert_eq!(menu.start().unwrap().0.frame(), 0);
