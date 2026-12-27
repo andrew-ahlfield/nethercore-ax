@@ -676,6 +676,16 @@ $replay = Start-Process ..\ax-console.exe -ArgumentList 'run game.axrom --sessio
 if ($replay.ExitCode -ne 0) { throw 'Playback failed. Check replay/report.json.' }
 ```
 
+## Play on Linux
+
+Install the [build packages](../CONTRIBUTING.md#fresh-checkout), then run `cargo build --release --locked --bin ax-console --bin ax-devkit`. `ax-console` opens the launcher and `ax-devkit try NAME DIR` plays any windowed example. The Windows sections below and above apply, with these differences:
+
+- The library and local progress live under `$XDG_DATA_HOME/Nethercore/AX`, by default `~/.local/share/Nethercore/AX`.
+- **Open a cartridge** uses `zenity` or `kdialog`. Without either, pass the ROM path on the command line.
+- Splitting one keyboard and mouse needs X11 or XWayland. Native Wayland is untested.
+- The controls screen names keys by US position, not the active layout.
+- Linux keeps drawing a covered window, because X11 reports covered windows as hidden.
+
 ## Graphics on Windows
 
 Choose **Graphics** in **My games** or on a game's setup screen. **Automatic** prefers a compatible high-performance GPU. You can select a GPU and backend for the next game window. Console remembers your preference on this PC. If that option is unavailable, it tries another compatible adapter. The monitor shows which one opened.

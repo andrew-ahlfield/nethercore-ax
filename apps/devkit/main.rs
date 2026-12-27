@@ -50,7 +50,7 @@ const USAGE: launch::Usage = launch::Usage {
         (
             "try",
             &[" NAME NEW_DIR"],
-            "Copy, build and run a bundled project. Windowed examples need Windows.",
+            "Copy, build and run a bundled project. Windowed examples need Windows or Linux.",
         ),
         (
             "export",
@@ -65,7 +65,7 @@ const USAGE: launch::Usage = launch::Usage {
         (
             "play",
             &[" PROJECT_DIR NEW_DIR"],
-            "Open the saved project in a Console window on Windows.",
+            "Open the saved project in a Console window on Windows or Linux.",
         ),
         (
             "test",
