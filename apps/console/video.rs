@@ -255,9 +255,17 @@ pub fn open(
     surface::device(instance, Some(surface), true, failed)
 }
 
-/// The play window, held across a rematch so that a full screen game does not
-/// drop back to the desktop.
-pub type Kept = std::rc::Rc<std::cell::RefCell<Option<std::sync::Arc<Window>>>>;
+/// The play window and its graphics device, held across a rematch. A full screen
+/// game does not drop back to the desktop, and the driver never has to close one
+/// swapchain and open another on the same window. Doing that again on a later
+/// rematch could hang inside the NVIDIA driver.
+#[derive(Default)]
+pub struct Retained {
+    pub window: Option<std::sync::Arc<Window>>,
+    pub adapter: Option<w::Adapter>,
+    pub display: Option<ax_graphics::display::Display>,
+}
+pub type Kept = std::rc::Rc<std::cell::RefCell<Retained>>;
 
 #[derive(Default)]
 pub struct Menu {

@@ -715,10 +715,15 @@ pub fn open_adapter(
     }
     let (device, queue) =
         pollster::block_on(adapter.request_device(&request)).map_err(|_| "device")?;
+    watch(&device, failed);
+    Ok((adapter, device, queue))
+}
+
+/// Report device errors to the current installation.
+pub fn watch(device: &w::Device, failed: impl Fn() + Clone + Send + Sync + 'static) {
     let error = failed.clone();
     device.on_uncaptured_error(Arc::new(move |_| error()));
     device.set_device_lost_callback(move |_, _| failed());
-    Ok((adapter, device, queue))
 }
 
 pub const GPU_WAIT: Duration = Duration::from_secs(5);

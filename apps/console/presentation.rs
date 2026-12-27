@@ -909,14 +909,34 @@ impl<'a> Scene<'a> {
         }
         let observe = matches!(target, Target::CheckTexture);
         let display_only = matches!(target, Target::Display);
+        #[cfg(desktop)]
+        let mut surface = surface;
         let selected = match &target {
             #[cfg(desktop)]
-            Target::Live(live) => crate::video::open(
-                instance,
-                surface.as_ref().ok_or_else(|| fault("surface"))?,
-                &live.settings,
-                generation.failure_callback(),
-            ),
+            Target::Live(live) => {
+                let mut kept = live.kept.borrow_mut();
+                if let (Some(adapter), Some(display)) = (kept.adapter.clone(), kept.display.take())
+                {
+                    let Display {
+                        device,
+                        queue,
+                        surface: prior,
+                        ..
+                    } = display;
+                    surface::watch(&device, generation.failure_callback());
+                    surface = Some(prior);
+                    Ok((adapter, device, queue))
+                } else {
+                    let opened = crate::video::open(
+                        instance,
+                        surface.as_ref().ok_or_else(|| fault("surface"))?,
+                        &live.settings,
+                        generation.failure_callback(),
+                    );
+                    kept.adapter = opened.as_ref().ok().map(|(adapter, ..)| adapter.clone());
+                    opened
+                }
+            }
             _ => surface::select_device(
                 instance,
                 surface.as_ref(),
@@ -2719,7 +2739,10 @@ impl<'a> Host<'a> {
             attrs
         };
         #[cfg(desktop)]
-        let kept = self.live.as_ref().and_then(|live| live.kept.take());
+        let kept = self
+            .live
+            .as_ref()
+            .and_then(|live| live.kept.borrow_mut().window.take());
         #[cfg(not(desktop))]
         let kept: Option<Arc<Window>> = None;
         let rematch = kept.is_some();
@@ -2755,19 +2778,25 @@ impl<'a> Host<'a> {
         let result = if let Some(live) = &self.live
             && !self.proof.check
         {
-            crate::video::attach(events, window.clone(), live.instance.as_ref())
+            match (&live.instance, &live.kept.borrow().display) {
+                (Some(instance), Some(_)) => Ok((instance.clone(), None)),
+                (prior, _) => crate::video::attach(events, window.clone(), prior.as_ref())
+                    .map(|(instance, surface)| (instance, Some(surface))),
+            }
         } else {
             surface::create(events, window.clone(), self.proof.check)
+                .map(|(instance, surface)| (instance, Some(surface)))
         };
         #[cfg(not(desktop))]
-        let result = surface::create(events, window.clone(), self.proof.check);
+        let result = surface::create(events, window.clone(), self.proof.check)
+            .map(|(instance, surface)| (instance, Some(surface)));
         let (instance, surface) = result.map_err(unsupported)?;
         let target = Target::Standard;
         #[cfg(desktop)]
         let target = self.live.take().map_or(target, Target::Live);
         let (scene, display) = Scene::open_target(
             &instance,
-            Some(surface),
+            surface,
             asset,
             self.budgets,
             self.proof.check,

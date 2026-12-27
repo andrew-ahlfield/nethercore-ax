@@ -605,7 +605,7 @@ fn run(path: Option<PathBuf>, standalone: bool) -> Result<()> {
         #[cfg(desktop)]
         {
             // Only a rematch reuses the window. An error can end one early.
-            desktop.menu.video.kept.take();
+            drop(desktop.menu.video.kept.take());
             if desktop.menu.leave() {
                 return Ok(());
             }

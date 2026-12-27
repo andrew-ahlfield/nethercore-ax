@@ -275,15 +275,21 @@ fn install<'a>(
         }
         return Ok(false);
     }
-    let (window, ..) = host
-        .active
-        .as_ref()
-        .ok_or_else(|| super::fault("no_window"))?;
     let reset = host.offline.as_ref().unwrap().reset;
+    let (window, native, scene) = host
+        .active
+        .take()
+        .ok_or_else(|| super::fault("no_window"))?;
     // winit does not promise a window between two event loop runs. It works on
     // X11, where a new one would briefly show the desktop behind it.
     if reset && cfg!(not(windows)) {
-        kept.replace(Some(window.clone()));
+        let super::Native { display, .. } = native;
+        // Free this match's textures and meshes before loading them again.
+        drop(scene);
+        super::surface::drain(&display.device).map_err(super::unsupported)?;
+        let mut kept = kept.borrow_mut();
+        kept.window = Some(window);
+        kept.display = Some(display);
     }
     Ok(reset)
 }
