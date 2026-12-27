@@ -2,6 +2,7 @@
 -- with the actual local seat order and no invitation or assignment actions.
 local s
 return function(event, p)
+    if p.results then return results(event, p) end
     if event == 'open' then
         s = {focus='controls'}
         return

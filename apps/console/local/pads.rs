@@ -33,7 +33,7 @@ const BUTTONS: [Key; 14] = [
 ];
 
 // Position of View (Select on many pads) in BUTTONS and the saved profile.
-const VIEW: u8 = 13;
+pub(super) const VIEW: u8 = 13;
 
 pub(super) fn button(i: usize) -> Option<(u16, &'static str)> {
     let code = match i {
@@ -113,11 +113,17 @@ impl Apartment {
 pub(crate) struct ButtonCapture {
     pad: Option<Gamepad>,
     ready: bool,
+    centered: bool,
     apartment: Option<Apartment>,
 }
 
 impl ButtonCapture {
     pub fn poll(&mut self, number: u32) -> Option<super::Control> {
+        let reading = self.reading(number)?;
+        self.read(reading).map(super::Control::Pad)
+    }
+
+    fn reading(&mut self, number: u32) -> Option<GamepadReading> {
         if self.apartment.is_none() {
             self.apartment = Apartment::open();
         }
@@ -126,12 +132,32 @@ impl ButtonCapture {
         if self.pad != pad {
             self.pad = pad;
             self.ready = false;
+            self.centered = false;
         }
-        let Some(reading) = self.pad.as_ref().and_then(|p| p.GetCurrentReading().ok()) else {
+        let reading = self.pad.as_ref().and_then(|p| p.GetCurrentReading().ok());
+        if reading.is_none() {
             self.ready = false;
-            return None;
-        };
-        self.read(reading).map(super::Control::Pad)
+            self.centered = false;
+        }
+        reading
+    }
+
+    /// The results screen also takes the left stick, and View for a rematch.
+    pub(crate) fn results(&mut self, number: u32) -> Option<&'static str> {
+        let reading = self.reading(number)?;
+        self.choose(reading)
+    }
+
+    fn choose(&mut self, reading: GamepadReading) -> Option<&'static str> {
+        let y = reading.LeftThumbstickY;
+        if y.abs() < 0.3 {
+            self.centered = true;
+        } else if y.abs() > 0.6 && std::mem::take(&mut self.centered) {
+            return Some(if y > 0. { "Up" } else { "Down" });
+        }
+        let i = self.read(reading)?;
+        let action = self.navigate(i);
+        if i == VIEW { Some("Rematch") } else { action }
     }
 
     pub(crate) fn connected(&self) -> bool {
@@ -198,6 +224,29 @@ fn navigation_waits_for_neutral_and_consumes_each_press() {
     assert_eq!(press(&mut capture, Key::B), Some("Escape"));
     assert_eq!(press(&mut capture, Key(0)), None);
     assert_eq!(press(&mut capture, Key::DPadDown), Some("Down"));
+}
+
+#[test]
+fn results_take_the_stick_and_view_after_neutral() {
+    let mut pad = ButtonCapture::default();
+    let mut read = |buttons, y| {
+        pad.choose(GamepadReading {
+            Buttons: buttons,
+            LeftThumbstickY: y,
+            ..Default::default()
+        })
+    };
+    // Controls still held from the match do nothing until released.
+    assert_eq!(read(Key::A, -1.), None);
+    assert_eq!(read(Key(0), 0.), None);
+    assert_eq!(read(Key(0), -1.), Some("Down"));
+    assert_eq!(read(Key(0), -1.), None);
+    assert_eq!(read(Key(0), 0.), None);
+    assert_eq!(read(Key(0), 1.), Some("Up"));
+    assert_eq!(read(Key(0), 0.), None);
+    assert_eq!(read(Key::A, 0.), Some("Enter"));
+    assert_eq!(read(Key(0), 0.), None);
+    assert_eq!(read(Key::View, 0.), Some("Rematch"));
 }
 
 impl Drop for Apartment {

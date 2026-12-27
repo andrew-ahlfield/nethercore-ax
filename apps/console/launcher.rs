@@ -42,7 +42,7 @@ impl From<super::Failure> for PlayError {
 #[cfg(desktop)]
 mod controls;
 #[cfg(desktop)]
-pub(crate) use controls::playing::Playing;
+pub(crate) use controls::playing::{Choice as Leave, Playing};
 #[cfg(desktop)]
 mod library;
 #[cfg(desktop)]
@@ -68,6 +68,9 @@ const SOURCE: &str = concat!(
     "\nend)()\n",
     "local controls = (function()\n",
     include_str!("launcher/controls.luau"),
+    "\nend)()\n",
+    "local results = (function()\n",
+    include_str!("launcher/results.luau"),
     "\nend)()\n",
     "local playing = (function()\n",
     include_str!("launcher/playing.luau"),
@@ -292,6 +295,11 @@ pub struct Launcher<'a> {
     viewport: [u32; 2],
     selected: Option<Cartridge>,
     preview: Option<Cartridge>,
+    // Opened with the Console. Quitting this game closes the Console too.
+    #[cfg(desktop)]
+    startup: Option<PathBuf>,
+    #[cfg(desktop)]
+    pub(super) quit: std::rc::Rc<std::cell::Cell<bool>>,
     digest: [u8; 32],
     setup: Option<(Context, Table)>,
     preset: Option<Preset>,
@@ -356,6 +364,10 @@ impl<'a> Launcher<'a> {
             viewport: [480, 270],
             selected: None,
             preview: None,
+            #[cfg(desktop)]
+            startup: None,
+            #[cfg(desktop)]
+            quit: Default::default(),
             digest: [0; 32],
             setup: None,
             preset: None,
@@ -448,6 +460,10 @@ impl<'a> Launcher<'a> {
     // game the player opens, even one with the same name or digest.
     pub(super) fn select_startup(&mut self, path: PathBuf, standalone: bool) -> Result<()> {
         self.select(path)?;
+        #[cfg(desktop)]
+        {
+            self.startup = self.selected.as_ref().map(|game| game.path.clone());
+        }
         if !standalone {
             self.preview = self.selected.clone();
         }
@@ -1171,6 +1187,16 @@ impl<'a> Launcher<'a> {
                 self.bindings.profile = self.load_profile(&self.digest, &schema);
             }
         }
+    }
+
+    /// Quit on the results screen returns to whatever opened the Console,
+    /// unless there is something left to tell the player.
+    #[cfg(desktop)]
+    pub(super) fn leave(&self) -> bool {
+        self.quit.take()
+            && self.message.is_empty()
+            && self.report.is_empty()
+            && self.library_warning.is_none()
     }
 
     pub(super) fn finish_play(&mut self, result: Result<(), PlayError>) {

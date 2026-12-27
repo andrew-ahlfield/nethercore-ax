@@ -131,6 +131,7 @@ pub(crate) struct Peer<'a> {
     pub end_frame: Option<i32>,
     pub samples: &'a [crate::Sample],
     pub realign: &'a std::cell::Cell<Option<Instant>>,
+    pub result: &'a std::cell::OnceCell<ax_core::game::MatchResult>,
     pub step: Box<Step<'a>>,
 }
 
@@ -249,6 +250,7 @@ fn install<'a>(
             menu.attach_audio(sound.clone());
         }
     }
+    let kept = live.kept.clone();
     host.live = Some(live);
     host.sound = playback;
     host.offline = offline;
@@ -273,8 +275,15 @@ fn install<'a>(
         }
         return Ok(false);
     }
-    host.active
+    let (window, ..) = host
+        .active
         .as_ref()
         .ok_or_else(|| super::fault("no_window"))?;
-    Ok(host.offline.unwrap().reset)
+    let reset = host.offline.as_ref().unwrap().reset;
+    // winit does not promise a window between two event loop runs. It works on
+    // X11, where a new one would briefly show the desktop behind it.
+    if reset && cfg!(not(windows)) {
+        kept.replace(Some(window.clone()));
+    }
+    Ok(reset)
 }

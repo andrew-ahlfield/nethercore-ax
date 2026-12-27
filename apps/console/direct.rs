@@ -1204,6 +1204,7 @@ fn play<'a>(
         let mut origin = Instant::now();
         let mut startup = (paced && !desktop).then(|| Startup::new(origin));
         let realign = std::cell::Cell::new(None);
+        let result = std::cell::OnceCell::new();
         let mut saved = replay::Boundaries::default();
         #[cfg(desktop)]
         let mut window = window;
@@ -1348,6 +1349,11 @@ fn play<'a>(
             receipt.max_step_us = receipt.max_step_us.max(start.elapsed().as_micros());
             run.forward = game.frame();
             run.last_confirmed = game.last_confirmed();
+            if result.get().is_none()
+                && let Some(confirmed) = game.confirmed_result()
+            {
+                let _ = result.set(confirmed.clone());
+            }
             if link.overflow()
                 || (Some(run.forward) == end_frame && run.last_confirmed != Some(tick))
                 || (!paced
@@ -1475,6 +1481,7 @@ fn play<'a>(
                     end_frame,
                     samples: &samples,
                     realign: &realign,
+                    result: &result,
                     step: Box::new(&mut step),
                 },
                 playback,

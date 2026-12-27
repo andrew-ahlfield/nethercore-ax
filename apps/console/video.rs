@@ -255,8 +255,13 @@ pub fn open(
     surface::device(instance, Some(surface), true, failed)
 }
 
+/// The play window, held across a rematch so that a full screen game does not
+/// drop back to the desktop.
+pub type Kept = std::rc::Rc<std::cell::RefCell<Option<std::sync::Arc<Window>>>>;
+
 #[derive(Default)]
 pub struct Menu {
+    pub kept: Kept,
     pub settings: Settings,
     pub adapters: Vec<(String, String)>,
     pub display: Option<MonitorHandle>,
@@ -385,6 +390,7 @@ impl Counters {
 
 #[derive(Default)]
 pub struct Live {
+    pub kept: Kept,
     pub rom: Option<[u8; 32]>,
     pub menu: Option<Box<crate::launcher::Playing>>,
     pub settings: Settings,
@@ -410,6 +416,7 @@ impl<'a> Player<'a> {
                 settings: menu.settings.clone(),
                 display: menu.display.clone(),
                 instance: menu.instance.clone(),
+                kept: menu.kept.clone(),
                 ..Default::default()
             },
         }

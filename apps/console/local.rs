@@ -315,6 +315,17 @@ impl<Id: Copy + Eq> Seats<Id> {
         }
     }
 
+    /// Shown for a moment after the results screen closes.
+    pub fn results_hint(&self, online: bool) -> &'static str {
+        if online {
+            "Esc Leave match"
+        } else if self.layout.uses_pad(pads::VIEW) {
+            "F5 Rematch    Esc Quit"
+        } else {
+            "F5 or Select Rematch    Esc Quit"
+        }
+    }
+
     // Treat System as a focus handoff. The same acquisition snapshots as
     // alt-tab require a release before held keys, buttons or axes rearm.
     pub fn open_menu(&mut self, ns: u64) -> Result<()> {

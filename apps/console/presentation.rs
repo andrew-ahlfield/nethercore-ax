@@ -750,6 +750,8 @@ pub(super) struct Scene<'a> {
     #[cfg(desktop)]
     hint: Option<Instant>,
     #[cfg(desktop)]
+    results_hint: Option<(Instant, &'static str)>,
+    #[cfg(desktop)]
     submitted: Option<Submitted<'a>>,
     #[cfg(desktop)]
     recording_room: Option<usize>,
@@ -800,7 +802,11 @@ impl<'a> Scene<'a> {
         let hint = self.menu.is_some()
             && self.menu_rows.is_none()
             && self.hint.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(4);
-        let text = pointer.or_else(|| {
+        let results = self
+            .results_hint
+            .filter(|(shown, _)| shown.elapsed() < Duration::from_secs(6))
+            .map(|(_, text)| text);
+        let text = pointer.or(results).or_else(|| {
             (hint && self.monitor.as_ref().is_none_or(|m| m.quads.is_empty()))
                 .then(|| seats.menu_hint())
         });
@@ -1094,6 +1100,8 @@ impl<'a> Scene<'a> {
             menu_rows: None,
             #[cfg(desktop)]
             hint: None,
+            #[cfg(desktop)]
+            results_hint: None,
             #[cfg(desktop)]
             submitted: None,
             #[cfg(desktop)]
@@ -2612,6 +2620,10 @@ impl PeerDisplay {
     }
 }
 
+/// Ticks to leave the game's own ending on screen, 1.5 seconds.
+#[cfg(desktop)]
+const RESULTS_DELAY: i32 = crate::TICK_HZ as i32 * 3 / 2;
+
 struct Host<'a> {
     preview: Option<(&'a mut super::Game, &'a [Option<u8>])>,
     #[cfg(desktop)]
@@ -2706,21 +2718,32 @@ impl<'a> Host<'a> {
         } else {
             attrs
         };
-        let window = if self.proof.check {
-            events.create_window(attrs.with_inner_size(PhysicalSize::<u32>::from(CHECK_SIZES[0])))
+        #[cfg(desktop)]
+        let kept = self.live.as_ref().and_then(|live| live.kept.take());
+        #[cfg(not(desktop))]
+        let kept: Option<Arc<Window>> = None;
+        let rematch = kept.is_some();
+        let window = if let Some(window) = kept {
+            window.set_title(&attrs.title);
+            Ok(window)
+        } else if self.proof.check {
+            events
+                .create_window(attrs.with_inner_size(PhysicalSize::<u32>::from(CHECK_SIZES[0])))
+                .map(Arc::new)
         } else {
             #[cfg(desktop)]
             {
-                crate::video::play_window(events, attrs, self.live.as_ref())
+                crate::video::play_window(events, attrs, self.live.as_ref()).map(Arc::new)
             }
             #[cfg(not(desktop))]
             {
                 let size = play_size(events.primary_monitor().map(|monitor| monitor.size()));
-                events.create_window(attrs.with_inner_size(PhysicalSize::<u32>::from(size)))
+                events
+                    .create_window(attrs.with_inner_size(PhysicalSize::<u32>::from(size)))
+                    .map(Arc::new)
             }
         }
         .map_err(|_| unsupported("window"))?;
-        let window = Arc::new(window);
         let size: [u32; 2] = window.inner_size().into();
         if !size.contains(&0)
             && let Some((game, seats)) = &mut self.preview
@@ -2756,7 +2779,7 @@ impl<'a> Host<'a> {
         self.active = Some((window, native, scene));
         #[cfg(desktop)]
         if let Some((origin, seats)) = &mut self.local {
-            let scene = &mut self.active.as_mut().unwrap().2;
+            let (scene_window, _, scene) = self.active.as_mut().unwrap();
             scene.recording_room = self
                 .offline
                 .as_ref()
@@ -2780,6 +2803,10 @@ impl<'a> Host<'a> {
             // Start input and simulation together, after creating the window
             // and uploading the scene. Startup is never overdue gameplay.
             *origin = Instant::now();
+            if rematch && scene_window.has_focus() {
+                // This window already has focus, so no event will report it.
+                seats.window(0, &WindowEvent::Focused(true), false)?;
+            }
             if self.peer.is_some() {
                 events.set_control_flow(ControlFlow::Poll);
             }
@@ -2914,18 +2941,111 @@ impl<'a> Host<'a> {
         Ok(())
     }
 
-    fn event(&mut self, events: &ActiveEventLoop, event: WindowEvent) -> Result<()> {
-        let Some((window, native, scene)) = &mut self.active else {
+    // Repaint the System surface, or act on the choice that closed it.
+    #[cfg(desktop)]
+    fn menu_changed(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        use crate::launcher::Leave;
+        let Some((window, _, scene)) = &mut self.active else {
             return Ok(());
         };
-        #[cfg(desktop)]
+        let (Some(menu), Some((origin, seats))) = (&mut scene.menu, &mut self.local) else {
+            return Ok(());
+        };
+        scene.menu_rows = None;
+        if menu.active() {
+            scene.menu_rows = Some(menu.paint(self.budgets, scene.art)?);
+            window.request_redraw();
+            return Ok(());
+        }
+        match menu.take_choice() {
+            Some(Leave::Rematch) => {
+                if let Some(offline) = &mut self.offline {
+                    offline.reset = true;
+                }
+                events.exit();
+                return Ok(());
+            }
+            Some(Leave::Quit) => {
+                events.exit();
+                return Ok(());
+            }
+            Some(Leave::Stay) => {
+                // The game may have nothing left to do. Say how to go on.
+                scene.results_hint =
+                    Some((Instant::now(), seats.results_hint(self.peer.is_some())));
+            }
+            None => {}
+        }
+        if seats.resume(origin.elapsed().as_nanos() as u64, menu.profile())? {
+            if let Some(peer) = &mut self.peer {
+                (peer.step)(super::direct::PeerFrame::Labels(seats.labels(peer.slots)))?;
+            } else if let Some(offline) = &mut self.offline {
+                let slots: Vec<_> = offline.locals.iter().flatten().copied().collect();
+                offline.game.set_binding_labels(seats.labels(&slots));
+            }
+        }
+        window.request_redraw();
+        Ok(())
+    }
+
+    #[cfg(desktop)]
+    fn poll_menu(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        if let Some((window, _, scene)) = &mut self.active
+            && let Some(menu) = &mut scene.menu
+            && menu.active()
+            && window.has_focus()
+            && let Some((_, seats)) = &self.local
+            && menu.poll(seats, scene.art)?
+        {
+            self.menu_changed(events)?;
+        }
+        Ok(())
+    }
+
+    // Open the results screen once, a moment after the match is decided. The
+    // game's own ending shows first and keeps running behind it.
+    #[cfg(desktop)]
+    fn offer_results(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        let Some((_, _, scene)) = &mut self.active else {
+            return Ok(());
+        };
+        let (Some(menu), Some((origin, seats))) = (&mut scene.menu, &mut self.local) else {
+            return Ok(());
+        };
+        if scene.prompt.is_some() || !menu.awaits_result() {
+            return Ok(());
+        }
+        let (result, tick, slots) = match (&self.offline, &self.peer) {
+            (Some(offline), _) if !offline.reset => {
+                (offline.game.confirmed_result(), offline.game.frame(), None)
+            }
+            // A timed match closes by itself.
+            (_, Some(peer)) if peer.end_frame.is_none() => {
+                (peer.result.get(), self.frames[0].tick + 1, Some(peer.slots))
+            }
+            _ => return Ok(()),
+        };
+        let Some(result) = result.filter(|result| tick > result.tick + RESULTS_DELAY) else {
+            return Ok(());
+        };
+        seats.open_menu(origin.elapsed().as_nanos() as u64)?;
+        menu.open_results(seats, slots, scene.art, result)?;
+        self.menu_changed(events)
+    }
+
+    /// Give the System surface first use of an event. Return whether it kept it.
+    #[cfg(desktop)]
+    fn menu_event(&mut self, events: &ActiveEventLoop, event: &WindowEvent) -> Result<bool> {
+        let Some((window, _, scene)) = &mut self.active else {
+            return Ok(false);
+        };
         if scene.prompt.is_none()
             && let Some(menu) = &mut scene.menu
             && let Some((origin, seats)) = &mut self.local
         {
             let active = menu.active();
             use winit::keyboard::KeyCode;
-            let open = match &event {
+            let open = match event {
                 WindowEvent::KeyboardInput {
                     event,
                     is_synthetic: false,
@@ -2946,26 +3066,13 @@ impl<'a> Host<'a> {
                 }
                 if open
                     || menu.event(
-                        &event,
+                        event,
                         window.has_focus(),
                         window.inner_size().into(),
                         scene.art,
                     )?
                 {
-                    scene.menu_rows = None;
-                    if menu.active() {
-                        scene.menu_rows = Some(menu.paint(self.budgets, scene.art)?);
-                    } else if seats.resume(now, menu.profile())? {
-                        if let Some(peer) = &mut self.peer {
-                            (peer.step)(super::direct::PeerFrame::Labels(
-                                seats.labels(peer.slots),
-                            ))?;
-                        } else if let Some(offline) = &mut self.offline {
-                            let slots: Vec<_> = offline.locals.iter().flatten().copied().collect();
-                            offline.game.set_binding_labels(seats.labels(&slots));
-                        }
-                    }
-                    window.request_redraw();
+                    self.menu_changed(events)?;
                 }
                 if matches!(
                     event,
@@ -2973,10 +3080,21 @@ impl<'a> Host<'a> {
                         | WindowEvent::MouseInput { .. }
                         | WindowEvent::Focused(_)
                 ) {
-                    return Ok(());
+                    return Ok(true);
                 }
             }
         }
+        Ok(false)
+    }
+
+    fn event(&mut self, events: &ActiveEventLoop, event: WindowEvent) -> Result<()> {
+        #[cfg(desktop)]
+        if self.menu_event(events, &event)? {
+            return Ok(());
+        }
+        let Some((window, native, scene)) = &mut self.active else {
+            return Ok(());
+        };
         if !self.proof.check
             && let WindowEvent::KeyboardInput {
                 event,
@@ -3219,24 +3337,17 @@ impl ApplicationHandler for Host<'_> {
     }
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         #[cfg(desktop)]
-        if !events.exiting()
-            && let Some((window, _, scene)) = &mut self.active
-            && let Some(menu) = &mut scene.menu
-            && menu.active()
-            && window.has_focus()
-            && let Some((_, seats)) = &self.local
-            && menu.poll(seats)
-        {
-            scene.menu_rows = None;
-            match menu.paint(self.budgets, scene.art) {
-                Ok(rows) => scene.menu_rows = Some(rows),
-                Err(e) => {
-                    self.failure = Some(e);
-                    events.exit();
-                    return;
-                }
+        if !events.exiting() {
+            let polled = self
+                .offer_results(events)
+                .and_then(|()| self.poll_menu(events));
+            if let Err(e) = polled {
+                self.failure = Some(e);
+                events.exit();
             }
-            window.request_redraw();
+            if events.exiting() {
+                return;
+            }
         }
         #[cfg(desktop)]
         if !events.exiting() && self.peer.is_some() {

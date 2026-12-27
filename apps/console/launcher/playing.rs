@@ -7,17 +7,127 @@ use ax_core::{
         Artwork,
         budget::{Budgets, Reservation},
     },
+    game::{MatchResult, OutcomeKind},
     host::HostVm,
 };
 use ax_graphics::canvas::Quad;
 use mlua::{Function, Table};
-use std::rc::Rc;
+use std::{
+    cell::Cell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 use winit::{
     event::{MouseButton, WindowEvent},
     keyboard::{KeyCode, PhysicalKey},
 };
 
+// Players are still pressing buttons when a match ends. Ignore them briefly.
+const RESULTS_LOCK: Duration = Duration::from_millis(500);
+
+/// How the player left the results screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Choice {
+    Stay,
+    Rematch,
+    Quit,
+}
+
+struct Score {
+    name: String,
+    value: String,
+    won: bool,
+}
+
+/// One result, in seat or team order. AX never says that a higher score wins,
+/// so only winners and ranks name a winner here.
+struct Results {
+    title: String,
+    scores: Vec<Score>,
+    opened: Instant,
+    pads: [crate::local::ButtonCapture; ax_core::input::GAMEPADS],
+}
+
+impl Results {
+    fn new(result: &MatchResult) -> Self {
+        let outcome = &result.outcome;
+        let name = |id: u8| {
+            if outcome.teams {
+                format!("Team {id}")
+            } else {
+                format!("P{id}")
+            }
+        };
+        let first: Vec<u8> = match outcome.kind {
+            OutcomeKind::Winners => outcome.values.keys().copied().collect(),
+            OutcomeKind::Ranks => {
+                let best = outcome.values.values().min();
+                let ids = outcome
+                    .values
+                    .iter()
+                    .filter(|(_, rank)| Some(*rank) == best);
+                ids.map(|(&id, _)| id).collect()
+            }
+            OutcomeKind::Draw | OutcomeKind::Scores => vec![],
+        };
+        let title = match (outcome.kind, first.as_slice()) {
+            (OutcomeKind::Draw, _) => "Draw".into(),
+            (_, []) => "Match over".into(),
+            (_, &[id]) => format!("{} wins", name(id)),
+            (_, &[a, b]) => format!("{} and {} win", name(a), name(b)),
+            (_, ids) => format!("{} winners", ids.len()),
+        };
+        let listed = match outcome.kind {
+            OutcomeKind::Scores | OutcomeKind::Ranks => true,
+            // The title already names one or two winners.
+            OutcomeKind::Winners => first.len() > 2,
+            OutcomeKind::Draw => false,
+        };
+        let scores = outcome.values.iter().filter(|_| listed);
+        let scores = scores
+            .map(|(&id, &value)| Score {
+                name: name(id),
+                value: match outcome.kind {
+                    OutcomeKind::Scores => value.to_string(),
+                    OutcomeKind::Ranks => format!("#{value}"),
+                    _ => String::new(),
+                },
+                won: first.contains(&id),
+            })
+            .collect();
+        Self {
+            title,
+            scores,
+            opened: Instant::now(),
+            pads: Default::default(),
+        }
+    }
+
+    fn view(&self, lua: &mlua::Lua, exits: bool) -> mlua::Result<Table> {
+        let data = lua.create_table()?;
+        data.set("title", self.title.as_str())?;
+        data.set("exits", exits)?;
+        let scores = lua.create_table()?;
+        for score in &self.scores {
+            let row = lua.create_table()?;
+            row.set("name", score.name.as_str())?;
+            row.set("value", score.value.as_str())?;
+            row.set("won", score.won)?;
+            scores.push(row)?;
+        }
+        data.set("scores", scores)?;
+        Ok(data)
+    }
+}
+
 pub(crate) struct Playing {
+    results: Option<Results>,
+    // A game can keep playing after its first result. Offer the screen once.
+    offered: bool,
+    choice: Option<Choice>,
+    // Quitting closes the Console, because this game was opened with it.
+    exits: bool,
+    quit: Rc<Cell<bool>>,
     warning: Option<crate::launcher::progress::Warning>,
     vm: Rc<HostVm>,
     handler: Function,
@@ -63,6 +173,13 @@ impl Launcher<'_> {
         let mut player = Player::new(controls, &self.video, digest);
         player.progress = progress.and_then(Progress::sink);
         player.live.menu = Some(Box::new(Playing {
+            results: None,
+            offered: false,
+            choice: None,
+            exits: !online
+                && self.startup.is_some()
+                && self.startup.as_ref() == self.selected.as_ref().map(|game| &game.path),
+            quit: self.quit.clone(),
             warning: progress.map(|p| p.warning.clone()),
             vm: self.vm.clone(),
             handler: self.handler.clone(),
@@ -128,6 +245,35 @@ impl Playing {
         Ok(())
     }
 
+    /// Whether this play has not shown its result yet.
+    pub fn awaits_result(&self) -> bool {
+        !self.offered && !self.active()
+    }
+
+    pub fn open_results<Id: Copy + Eq>(
+        &mut self,
+        seats: &Seats<Id>,
+        slots: Option<&[u8]>,
+        art: &Artwork,
+        result: &MatchResult,
+    ) -> Result<()> {
+        self.offered = true;
+        self.results = Some(Results::new(result));
+        self.open(seats, slots, art)
+    }
+
+    /// The choice that closed the results screen, once.
+    pub fn take_choice(&mut self) -> Option<Choice> {
+        self.choice.take()
+    }
+
+    fn choose(&mut self, choice: Choice) {
+        self.quit.set(choice == Choice::Quit && self.exits);
+        self.choice = Some(choice);
+        self.results = None;
+        self.bindings.guide = None;
+    }
+
     fn dispatch(
         &self,
         event: &str,
@@ -145,6 +291,9 @@ impl Playing {
                     self.warning.as_ref().and_then(|w| w.get().copied()),
                 )?;
                 p.set("online", self.online)?;
+                if let Some(results) = &self.results {
+                    p.set("results", results.view(lua, self.exits)?)?;
+                }
                 if let Some(sound) = &self.sound
                     && let Some(levels) = sound.levels()
                 {
@@ -196,7 +345,23 @@ impl Playing {
         Ok((quads, display))
     }
 
-    pub fn poll(&mut self, seats: &Seats) -> bool {
+    pub fn poll(&mut self, seats: &Seats, art: &Artwork) -> Result<bool> {
+        if let Some(results) = &mut self.results {
+            // Any connected controller can answer, whoever it played as.
+            if results.opened.elapsed() < RESULTS_LOCK {
+                return Ok(false);
+            }
+            let mut pads = results.pads.iter_mut().zip(0..);
+            let Some(action) = pads.find_map(|(pad, i)| pad.results(i)) else {
+                return Ok(false);
+            };
+            self.action(action, [-1.; 2], art)?;
+            return Ok(true);
+        }
+        Ok(self.poll_guide(seats))
+    }
+
+    fn poll_guide(&mut self, seats: &Seats) -> bool {
         let Some(g) = &mut self.bindings.guide else {
             return false;
         };
@@ -222,7 +387,14 @@ impl Playing {
         if self.bindings.capture(event, focused, &mut self.message) {
             return Ok(true);
         }
+        let locked = self
+            .results
+            .as_ref()
+            .is_some_and(|results| results.opened.elapsed() < RESULTS_LOCK);
         let action = match event {
+            WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. } if locked => {
+                return Ok(false);
+            }
             WindowEvent::Focused(false)
             | WindowEvent::CursorLeft { .. }
             | WindowEvent::Resized(_) => {
@@ -251,6 +423,7 @@ impl Playing {
             } if focused && event.state.is_pressed() && !event.repeat => match event.physical_key {
                 PhysicalKey::Code(KeyCode::ArrowLeft) => "Left",
                 PhysicalKey::Code(KeyCode::ArrowRight) => "Right",
+                PhysicalKey::Code(KeyCode::F5) if self.results.is_some() => "Rematch",
                 PhysicalKey::Code(KeyCode::F9) if !self.bindings.listening() => {
                     if let Some(sound) = &self.sound {
                         sound.toggle();
@@ -290,6 +463,9 @@ impl Playing {
         };
         self.message = "";
         match op.as_str() {
+            "rematch" => self.choose(Choice::Rematch),
+            "quit" => self.choose(Choice::Quit),
+            "close" if self.results.is_some() => self.choose(Choice::Stay),
             "close" => self.bindings.guide = None,
             "show" => {
                 let g = self.bindings.guide.as_mut().unwrap();
@@ -468,4 +644,111 @@ fn online_guide_follows_admitted_cartridge_and_real_local_order() {
     let reopened = crate::audio::Playback::default();
     other.attach_audio(reopened.clone());
     assert!(!reopened.muted() && reopened.levels() == sound.levels());
+}
+
+#[cfg(test)]
+#[test]
+fn results_offer_a_rematch_and_only_quit_a_game_opened_with_the_console() {
+    use ax_core::{cartridge::export::build, game::Outcome};
+    crate::ax_compile_worker();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("ax.toml"),
+        "entry='main.luau'\nactions=[['jump','button']]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("main.luau"),
+        "return {init=function() end,update=function() end,draw=function() end}",
+    )
+    .unwrap();
+    let path = root.join("jump.axrom");
+    build(root).unwrap().publish(&path).unwrap();
+    let budgets = Budgets::new(32 << 20);
+    let result = |kind, teams, values: &[(u8, i32)]| MatchResult {
+        tick: 0,
+        outcome: Outcome {
+            kind,
+            teams,
+            values: values.iter().copied().collect(),
+        },
+    };
+    for (startup, online) in [(true, false), (false, false), (true, true)] {
+        let mut app = Launcher::new(&budgets).unwrap();
+        if startup {
+            app.select_startup(path.clone(), true).unwrap();
+        } else {
+            app.select(path.clone()).unwrap();
+        }
+        let schema = app.schema().unwrap();
+        let (_, mut art) = app.media();
+        art.finish_upload();
+        let mut panel = app
+            .player(Controls::default(), app.digest, online, None)
+            .live
+            .menu
+            .unwrap();
+        let seats = Seats::<u8>::new(&schema, 2, 0).unwrap();
+        let texts = |p: &Playing| -> Vec<String> {
+            let rows = p.dispatch("paint", [-1.; 2], &art).unwrap().1.unwrap();
+            rows.sequence_values::<Table>()
+                .map(|r| r.unwrap().get::<String>(5).unwrap().trim().to_owned())
+                .filter(|text| !text.is_empty())
+                .collect()
+        };
+        for (outcome, want) in [
+            (
+                result(OutcomeKind::Scores, false, &[(1, 5), (2, 3)]),
+                &["Match over", "P1", "5", "P2", "3"][..],
+            ),
+            (
+                result(OutcomeKind::Ranks, false, &[(1, 2), (2, 1), (3, 3)]),
+                &["P2 wins", "P1  #2", "P2  #1", "P3  #3"],
+            ),
+            (
+                result(OutcomeKind::Winners, true, &[(2, 1)]),
+                &["Team 2 wins"],
+            ),
+            (result(OutcomeKind::Draw, false, &[]), &["Draw"]),
+        ] {
+            panel.open_results(&seats, None, &art, &outcome).unwrap();
+            assert!(!panel.paint(&budgets, &art).unwrap().0.is_empty());
+            let shown = texts(&panel);
+            assert_eq!(shown[..want.len()], *want);
+            assert_eq!(shown.contains(&"Rematch".into()), !online);
+            assert_eq!(shown.contains(&"Quit".into()), startup && !online);
+            assert_eq!(shown.contains(&"Quit to My games".into()), !startup);
+            // Never act on a button still held from the match.
+            assert!(
+                !panel
+                    .poll(&Seats::new(&schema, 2, 0).unwrap(), &art)
+                    .unwrap()
+            );
+            panel.action("Escape", [-1.; 2], &art).unwrap();
+            assert_eq!(panel.take_choice(), Some(Choice::Stay));
+            assert!(!panel.active() && !panel.awaits_result());
+        }
+        let draw = result(OutcomeKind::Draw, false, &[]);
+        let mut choose = |events: &[&str]| {
+            panel.open_results(&seats, None, &art, &draw).unwrap();
+            for event in events {
+                panel.action(event, [-1.; 2], &art).unwrap();
+            }
+            panel.take_choice()
+        };
+        if online {
+            assert_eq!(choose(&["Rematch"]), None);
+            assert_eq!(choose(&["Enter"]), Some(Choice::Stay));
+            assert_eq!(choose(&["Down", "Enter"]), Some(Choice::Quit));
+        } else {
+            assert_eq!(choose(&["Enter"]), Some(Choice::Rematch));
+            assert_eq!(choose(&["Rematch"]), Some(Choice::Rematch));
+            assert_eq!(choose(&["Down", "Enter"]), Some(Choice::Stay));
+            assert!(!app.leave());
+            assert_eq!(choose(&["Up", "Enter"]), Some(Choice::Quit));
+        }
+        // An online room and a game picked from the library stay open.
+        assert_eq!(app.leave(), startup && !online);
+    }
 }

@@ -602,6 +602,14 @@ fn run(path: Option<PathBuf>, standalone: bool) -> Result<()> {
             }
         });
         desktop.menu.finish_play(result);
+        #[cfg(desktop)]
+        {
+            // Only a rematch reuses the window. An error can end one early.
+            desktop.menu.video.kept.take();
+            if desktop.menu.leave() {
+                return Ok(());
+            }
+        }
         desktop
             .menu
             .event("reset", [-1.; 2], |_| unreachable!())
