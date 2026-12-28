@@ -1,5 +1,5 @@
 //! Raw access inside the protected Game call, not mlua handles
-//! that would outlive a restored arena. No guest callbacks or retained host state.
+//! that would outlive a restored arena. No callbacks or retained collision state.
 mod balls;
 mod hull;
 mod solids;
@@ -10,7 +10,7 @@ use hull::Hull;
 use mlua::ffi;
 use parry3d::math::Vector;
 use solids::Body;
-use std::ffi::CStr;
+use std::{cell::Cell, ffi::CStr};
 
 type State = *mut ffi::lua_State;
 type Result<T> = std::result::Result<T, &'static CStr>;
@@ -24,6 +24,20 @@ const ROW: usize = 192;
 const HIT: usize = 48;
 const SMALL: usize = 16;
 const ARENA: usize = 64;
+
+// Keep only empty capacity on the VM's meter, outside checkpoints. A failed
+// scan can discard any buffer. Its next reservation and work are unchanged.
+#[derive(Default)]
+pub(crate) struct Buffers {
+    points: Cell<Vec<Vector>>,
+    excluded: Cell<Vec<u32>>,
+    contacts: Cell<Vec<parry3d::query::TrackedContact<()>>>,
+}
+
+fn recycle<T>(slot: &Cell<Vec<T>>, mut used: Vec<T>) {
+    used.clear();
+    slot.set(used);
+}
 
 #[derive(Clone, Copy, Default)]
 enum Geometry {
@@ -76,7 +90,6 @@ enum Query {
     },
 }
 
-#[derive(Clone, Copy)]
 enum Target<'a> {
     Bounds([f32; 3], [f32; 3]),
     Body(Body),
@@ -90,7 +103,7 @@ impl<'a> Target<'a> {
         dim: usize,
         has_ray: bool,
         fields: usize,
-        points: &'a mut Vec<Vector>,
+        cloud: &'a mut hull::Cloud,
         budget: &mut Budget,
     ) -> Result<Self> {
         enum Kind {
@@ -127,13 +140,14 @@ impl<'a> Target<'a> {
                 // Every scan reuses one vector, including single requests.
                 budget.scratch(n * size_of::<Vector>())?;
                 budget.charge(8 * n as u32)?;
+                let points = &mut cloud.points;
                 points.clear();
                 points.reserve_exact(n);
                 for i in 1..=n {
                     points.push(Vector::from_array(vector(l, i, 3)?));
                 }
                 ffi::lua_pop(l, 1);
-                return Ok(Target::Hull(Hull::new(p, q, points)?));
+                return Ok(Target::Hull(Hull::new(p, q, cloud)?));
             }
             if let Kind::Ball = kind {
                 if fields != 5 {
@@ -178,7 +192,7 @@ impl Query {
     fn hit(
         &self,
         dim: usize,
-        target: Target,
+        target: &Target,
         id: u32,
         scratch: &mut solids::Scratch,
     ) -> Result<Option<Hit>> {
@@ -189,8 +203,8 @@ impl Query {
         match self {
             Self::Ray { ray, limit, normal } => {
                 let entry = match target {
-                    Target::Bounds(lo, hi) => ray.cast(lo, hi, *limit),
-                    Target::Body(shape) => shape.ray(ray, *limit)?,
+                    Target::Bounds(lo, hi) => ray.cast(*lo, *hi, *limit, *normal),
+                    Target::Body(shape) => shape.ray(ray, *limit, *normal)?,
                     Target::Hull(shape) => shape.ray(ray, *limit)?,
                 };
                 let Some((distance, face)) = entry else {
@@ -212,7 +226,7 @@ impl Query {
                 op, source, motion, ..
             } => {
                 let other = match target {
-                    Target::Body(body) => body,
+                    Target::Body(body) => *body,
                     Target::Hull(hull) => return hull.hit(*op, *source, *motion, hit),
                     Target::Bounds(..) => return Err(INVALID),
                 };
@@ -240,9 +254,9 @@ unsafe fn posed(l: State, center: [f32; 3], start: usize, dim: usize) -> Result<
     }
 }
 
-unsafe fn source(l: State, dim: usize, center: [f32; 3]) -> Result<Body> {
+unsafe fn source(l: State, index: Key, dim: usize, center: [f32; 3]) -> Result<Body> {
     unsafe {
-        let kind = ffi::lua_rawgeti(l, -1, 4);
+        let kind = index.get(l);
         if kind == ffi::LUA_TTABLE {
             if sequence(l, 3, INVALID)? != 3 {
                 return Err(INVALID);
@@ -255,7 +269,7 @@ unsafe fn source(l: State, dim: usize, center: [f32; 3]) -> Result<Body> {
             ffi::lua_pop(l, 1);
             Ok(Body::Ball(Ball {
                 center,
-                radius: radius(l, 4)?,
+                radius: radius(l, index)?,
             }))
         }
     }
@@ -293,10 +307,11 @@ unsafe fn entries(
             }
             if ffi::lua_type(l, -2) == ffi::LUA_TNUMBER {
                 let k = ffi::lua_tonumber(l, -2);
-                valid_keys &= (1.0..=max as f64).contains(&k) && k.fract() == 0.0;
+                let index = k as u32;
+                valid_keys &= k == f64::from(index) && (1..=max).contains(&(index as usize));
                 if valid_keys {
-                    highest = highest.max(k as usize);
-                    visit(k as usize - 1)?;
+                    highest = highest.max(index as usize);
+                    visit(index as usize - 1)?;
                 }
             } else {
                 valid_keys = false;
@@ -328,9 +343,57 @@ unsafe fn tag<T>(
     }
 }
 
-unsafe fn number(l: State, index: usize) -> Result<f64> {
+// Compact requests and named rows share scalar, vector and shape decoding.
+// The trusted wrapper passes a group in slot 1 only after checking update
+// authority and the named fields. Compact calls always have a boolean there.
+#[derive(Clone, Copy, PartialEq)]
+enum Format {
+    Compact,
+    Named,
+}
+
+#[derive(Clone, Copy)]
+enum Key {
+    Index(usize),
+    Field(i32, &'static CStr),
+}
+
+impl From<usize> for Key {
+    fn from(i: usize) -> Self {
+        Self::Index(i)
+    }
+}
+
+impl Key {
+    unsafe fn get(self, l: State) -> i32 {
+        unsafe {
+            match self {
+                Self::Index(i) => ffi::lua_rawgeti(l, -1, i as _),
+                Self::Field(slot, name) => ffi::lua_rawgetfield(l, slot, name.as_ptr()),
+            }
+        }
+    }
+}
+
+impl Format {
+    fn key(self, i: usize, name: &'static CStr) -> Key {
+        match self {
+            Self::Compact => Key::Index(i),
+            Self::Named => Key::Field(-1, name),
+        }
+    }
+
+    fn shared(self, i: usize, name: &'static CStr) -> Key {
+        match self {
+            Self::Compact => Key::Index(i),
+            Self::Named => Key::Field(1, name),
+        }
+    }
+}
+
+unsafe fn number(l: State, index: impl Into<Key>) -> Result<f64> {
     unsafe {
-        if ffi::lua_rawgeti(l, -1, index as _) != ffi::LUA_TNUMBER {
+        if index.into().get(l) != ffi::LUA_TNUMBER {
             return Err(INVALID);
         }
         let n = ffi::lua_tonumber(l, -1);
@@ -339,7 +402,7 @@ unsafe fn number(l: State, index: usize) -> Result<f64> {
     }
 }
 
-unsafe fn uint(l: State, index: usize) -> Result<u32> {
+unsafe fn uint(l: State, index: impl Into<Key>) -> Result<u32> {
     unsigned(unsafe { number(l, index)? })
 }
 
@@ -360,7 +423,7 @@ fn strict_component(n: f64) -> Result<f32> {
     (n == 0.0 || x != 0.0).then_some(x).ok_or(INVALID)
 }
 
-unsafe fn vector(l: State, index: usize, dim: usize) -> Result<[f32; 3]> {
+unsafe fn vector(l: State, index: impl Into<Key>, dim: usize) -> Result<[f32; 3]> {
     unsafe { components(l, index, dim, component) }
 }
 
@@ -370,12 +433,12 @@ unsafe fn quaternion(l: State, index: usize) -> Result<[f32; 4]> {
 
 unsafe fn components<const N: usize>(
     l: State,
-    index: usize,
+    index: impl Into<Key>,
     dim: usize,
     convert: impl Fn(f64) -> Result<f32>,
 ) -> Result<[f32; N]> {
     unsafe {
-        ffi::lua_rawgeti(l, -1, index as _);
+        index.into().get(l);
         debug_assert!(dim <= N);
         let mut v = [0.0; N];
         let count = entries(l, dim, INVALID, |i| {
@@ -393,7 +456,7 @@ unsafe fn components<const N: usize>(
     }
 }
 
-unsafe fn radius(l: State, index: usize) -> Result<f32> {
+unsafe fn radius(l: State, index: impl Into<Key>) -> Result<f32> {
     let r = component(unsafe { number(l, index)? })?;
     (r > 0.0).then_some(r).ok_or(INVALID)
 }
@@ -406,22 +469,35 @@ struct Request {
     cap: usize,
 }
 
-unsafe fn request(l: State, header: &mut Budget<'_>) -> Result<Request> {
+unsafe fn request(l: State, header: &mut Budget<'_>, format: Format) -> Result<Request> {
     unsafe {
-        let fields = header.field("request", sequence(l, 10, INVALID))?;
-        if fields < 9 {
-            return header.field("request", Err(INVALID));
-        }
-        let op = header.field(
-            "operation",
-            tag(l, 1, |name| match name {
-                b"ray" => Some(None),
-                b"overlap" => Some(Some(Op::Overlap)),
-                b"contact" => Some(Some(Op::Contact)),
-                b"sweep" => Some(Some(Op::Sweep)),
-                _ => None,
-            }),
-        )?;
+        let (op, normal) = if format == Format::Named {
+            // Rays must supply a boolean (even false). Sweeps forbid the key.
+            let kind = ffi::lua_rawgetfield(l, -1, c"normal".as_ptr());
+            let value = ffi::lua_toboolean(l, -1) != 0;
+            ffi::lua_pop(l, 1);
+            match kind {
+                ffi::LUA_TNIL => (Some(Op::Sweep), false),
+                ffi::LUA_TBOOLEAN => (None, value),
+                _ => return header.field("normal", Err(INVALID)),
+            }
+        } else {
+            let fields = header.field("request", sequence(l, 10, INVALID))?;
+            if fields < 9 {
+                return header.field("request", Err(INVALID));
+            }
+            let op = header.field(
+                "operation",
+                tag(l, 1, |name| match name {
+                    b"ray" => Some(None),
+                    b"overlap" => Some(Some(Op::Overlap)),
+                    b"contact" => Some(Some(Op::Contact)),
+                    b"sweep" => Some(Some(Op::Sweep)),
+                    _ => None,
+                }),
+            )?;
+            (op, fields == 10)
+        };
         if !cfg!(all(
             target_arch = "x86_64",
             any(
@@ -432,15 +508,15 @@ unsafe fn request(l: State, header: &mut Budget<'_>) -> Result<Request> {
         )) {
             return Err(UNSUPPORTED);
         }
-        let dim = header.field("dimension", uint(l, 2))? as usize;
+        let dim = header.field("dimension", uint(l, format.shared(2, c"dimension")))? as usize;
         if !matches!(dim, 2 | 3) {
             return header.field("dimension", Err(UNSUPPORTED));
         }
-        let origin = header.field("origin", vector(l, 3, dim))?;
-        let mask = header.field("mask", uint(l, 7))?;
-        let cap = header.field("limit", uint(l, 9))? as usize;
+        let origin = header.field("origin", vector(l, format.key(3, c"origin"), dim))?;
+        let mask = header.field("mask", uint(l, format.key(7, c"mask")))?;
+        let cap = header.field("limit", uint(l, format.key(9, c"limit")))? as usize;
         let query = if let Some(op) = op {
-            if fields != 9 {
+            if normal {
                 return header.field("normal", Err(INVALID));
             }
             let convert = if op == Op::Sweep {
@@ -448,11 +524,14 @@ unsafe fn request(l: State, header: &mut Budget<'_>) -> Result<Request> {
             } else {
                 strict_component
             };
-            let motion = header.field("motion", components(l, 5, dim, convert))?;
+            let motion = header.field(
+                "motion",
+                components(l, format.key(5, c"motion"), dim, convert),
+            )?;
             if op != Op::Sweep && motion != [0.0; 3] {
                 return header.field("motion", Err(INVALID));
             }
-            let source = header.field("body", source(l, dim, origin))?;
+            let source = header.field("body", source(l, format.key(4, c"body"), dim, origin))?;
             Query::Volume {
                 op,
                 source,
@@ -464,15 +543,18 @@ unsafe fn request(l: State, header: &mut Budget<'_>) -> Result<Request> {
                 },
             }
         } else {
-            let normal = fields == 10;
-            if normal {
+            if normal && format == Format::Compact {
                 header.field(
                     "normal",
                     tag(l, 10, |name| (name == b"normal").then_some(())),
                 )?;
             }
-            let direction = header.field("direction", vector(l, 4, dim))?;
-            let limit = header.field("distance", number(l, 5).and_then(strict_component))?;
+            let direction =
+                header.field("direction", vector(l, format.key(4, c"direction"), dim))?;
+            let limit = header.field(
+                "distance",
+                number(l, format.key(5, c"distance")).and_then(strict_component),
+            )?;
             if limit < 0.0 {
                 return header.field("distance", Err(INVALID));
             }
@@ -495,9 +577,9 @@ unsafe fn request(l: State, header: &mut Budget<'_>) -> Result<Request> {
 }
 
 // Leave the exclusion list on top. Check its length before reserving scratch.
-unsafe fn exclusions(l: State, max: usize) -> Result<usize> {
+unsafe fn exclusions(l: State, max: usize, format: Format) -> Result<usize> {
     unsafe {
-        ffi::lua_rawgeti(l, -1, 8);
+        format.key(8, c"exclude").get(l);
         sequence(l, max, c"exclusion_limit")
     }
 }
@@ -520,7 +602,19 @@ struct Budget<'a> {
     workspace: usize,
 }
 
-impl Budget<'_> {
+impl<'a> Budget<'a> {
+    fn new(meter: &'a Meter) -> Self {
+        Self {
+            meter,
+            requests: 1,
+            targets: None,
+            cost: 0,
+            refused: None,
+            group_row: None,
+            workspace: 0,
+        }
+    }
+
     // Keep only the failing field. The compact single-call API has no row.
     fn field<T>(&mut self, name: &'static str, value: Result<T>) -> Result<T> {
         value.inspect_err(|_| {
@@ -565,6 +659,13 @@ unsafe fn cast(l: State, budget: &mut Budget) -> Result<()> {
         {
             return Err(INVALID);
         }
+        let format = if ffi::lua_type(l, 1) == ffi::LUA_TTABLE {
+            Format::Named
+        } else {
+            Format::Compact
+        };
+        // Both forms of a group have a table at index one. The compact
+        // single-request form starts with an operation name.
         let grouped = ffi::lua_rawgeti(l, 2, 1) == ffi::LUA_TTABLE;
         ffi::lua_pop(l, 1);
         if grouped {
@@ -573,19 +674,19 @@ unsafe fn cast(l: State, budget: &mut Budget) -> Result<()> {
             budget.requests = count;
             budget.charge((20 * count) as u32)?;
             return if count <= 4 {
-                group::<4>(l, budget, count)
+                group::<4>(l, budget, count, format)
             } else if count <= 8 {
-                group::<8>(l, budget, count)
+                group::<8>(l, budget, count, format)
             } else {
-                group::<SMALL>(l, budget, count)
+                group::<SMALL>(l, budget, count, format)
             };
         }
-        let req = request(l, budget)?;
+        let req = request(l, budget, format)?;
         let max = req.query.limit();
         ffi::lua_rawgeti(l, -1, 6);
         let n = sequence(l, max, c"target_limit")?;
         ffi::lua_pop(l, 1);
-        let exclusions = exclusions(l, max)?;
+        let exclusions = exclusions(l, max, format)?;
         // A zero-result request still validates every pair but never needs a sorted list.
         if req.cap <= 1 {
             single::<ARENA, 1>(l, req, n, exclusions, budget)
@@ -624,7 +725,7 @@ impl<const K: usize> Scan<K> {
         }
     }
 
-    fn test(&mut self, id: u32, target: Target, scratch: &mut solids::Scratch) -> Result<()> {
+    fn test(&mut self, id: u32, target: &Target, scratch: &mut solids::Scratch) -> Result<()> {
         let Some(hit) = self.req.query.hit(self.req.dim, target, id, scratch)? else {
             return Ok(());
         };
@@ -634,7 +735,7 @@ impl<const K: usize> Scan<K> {
             Query::Ray { .. } => 1,
             Query::Volume { .. } => self.req.volume_work(),
         };
-        // Non-nearest scans keep every hit for sorting, even with a short output limit.
+        // Every hit pays the same ranking charge, even with a short output limit.
         scratch
             .budget
             .charge(hit_work + if K > 1 { 32 } else { 0 })?;
@@ -654,14 +755,19 @@ impl<const K: usize> Scan<K> {
     }
 
     unsafe fn push(&mut self, l: State) {
+        let result = self.count.min(self.req.cap);
         if K > 1 {
-            self.hits[..self.count].sort_unstable_by(|a, b| self.req.order(a, b));
+            let order = |a: &Hit, b: &Hit| self.req.order(a, b);
+            if result < self.count {
+                self.hits[..self.count].select_nth_unstable_by(result, order);
+            }
+            self.hits[..result].sort_unstable_by(order);
         }
-        let result = &self.hits[..self.count.min(self.req.cap)];
+        let result = &self.hits[..result];
         unsafe {
             ffi::lua_createtable(l, result.len() as _, 0);
             for (i, h) in result.iter().enumerate() {
-                push_hit(l, h, self.req.dim);
+                push_hit(l, h, self.req.dim, None);
                 ffi::lua_rawseti(l, -2, (i + 1) as _);
             }
         }
@@ -713,7 +819,8 @@ unsafe fn scan<const N: usize, const K: usize>(
     budget: &mut Budget,
 ) -> Result<()> {
     let mut ids = [0; N];
-    let mut points = Vec::new();
+    let buffers = &budget.meter.queries;
+    let mut cloud = hull::Cloud::new(buffers.points.take());
     let mut scratch = solids::Scratch::new(budget);
     let dim = rows[0].req.dim;
     let has_ray = rows
@@ -751,14 +858,15 @@ unsafe fn scan<const N: usize, const K: usize>(
             scratch
                 .budget
                 .charge(decode + rows.len().div_ceil(2) as u32)?;
-            let target = Target::read(l, dim, has_ray, fields, &mut points, scratch.budget)?;
+            let mut target = Target::read(l, dim, has_ray, fields, &mut cloud, scratch.budget)?;
             // Convert min/max once for all sweeps, even if every sweep masks
             // this box. Reconstructing the endpoints would change ray hits.
-            let solid = match target {
-                Target::Bounds(lo, hi) if volumes => Target::Body(Body::bounds(dim, lo, hi)?),
-                _ => target,
+            let converted = match target {
+                Target::Bounds(lo, hi) if volumes => Some(Target::Body(Body::bounds(dim, lo, hi)?)),
+                _ => None,
             };
-            let mut bounds = match solid {
+            let mut hull_bounds = None;
+            let bounds = match converted.as_ref().unwrap_or(&target) {
                 Target::Body(body) if sweeps => body.box_bounds(None),
                 _ => None,
             };
@@ -769,46 +877,41 @@ unsafe fn scan<const N: usize, const K: usize>(
             };
             for row in &mut *rows {
                 if category & row.req.mask != 0 && !excluded[row.excluded.clone()].contains(&id) {
-                    // Only a selected pair needs support. A sweep may use a
-                    // ball on the same list as a ray that excludes it.
-                    let (shape, cast) = match (row.req.query, target) {
-                        (Query::Ray { .. }, Target::Body(Body::Ball(_)))
-                        | (
-                            Query::Volume {
-                                op: Op::Contact, ..
-                            },
-                            Target::Hull(_),
-                        ) => return Err(UNSUPPORTED),
-                        (Query::Ray { .. }, _) => (target, ray_cost),
-                        (Query::Volume { path, .. }, _) => {
-                            // Only the first selected box sweep needs to walk the hull.
-                            if path.is_some()
-                                && bounds.is_none()
-                                && let Target::Hull(hull) = solid
-                            {
-                                bounds = Some(hull.sweep_bounds(scratch.budget)?);
-                            }
+                    if let Target::Hull(hull) = &target
+                        && !hull.candidate(&row.req.query, &mut hull_bounds, scratch.budget)?
+                    {
+                        continue;
+                    }
+                    let cast = match row.req.query {
+                        Query::Ray { .. } => ray_cost,
+                        Query::Volume { path, .. } => {
                             if let (Some(path), Some(bounds)) = (path, bounds)
                                 && !path.intersects(bounds)
                             {
                                 continue;
                             }
-                            (solid, row.req.volume_work())
+                            row.req.volume_work()
                         }
                     };
                     if cast != 0 {
                         scratch.budget.charge(cast)?;
                     }
-                    if let Target::Hull(hull) = shape {
+                    if let Target::Hull(hull) = &mut target {
                         let sweep = matches!(row.req.query, Query::Volume { op: Op::Sweep, .. });
-                        scratch.budget.charge(hull.work(sweep))?;
+                        hull.prepare(sweep, scratch.budget)?;
                     }
+                    let shape = match row.req.query {
+                        Query::Volume { .. } => converted.as_ref().unwrap_or(&target),
+                        Query::Ray { .. } => &target,
+                    };
                     row.test(id, shape, &mut scratch)?;
                 }
             }
             ffi::lua_pop(l, 1);
         }
     }
+    recycle(&buffers.points, cloud.points);
+    recycle(&buffers.contacts, scratch.manifold.points);
     Ok(())
 }
 
@@ -848,36 +951,43 @@ unsafe fn single<const N: usize, const K: usize>(
 
 // A dense list of ordinary nearest requests. Slot 3 holds the shared Luau
 // table until the scan returns. No table handle or state survives this call.
-unsafe fn group<const M: usize>(l: State, budget: &mut Budget, count: usize) -> Result<()> {
+unsafe fn group<const M: usize>(
+    l: State,
+    budget: &mut Budget,
+    count: usize,
+    format: Format,
+) -> Result<()> {
     const {
         assert!(size_of::<Scan<1>>() <= ROW);
     }
     unsafe {
         ffi::lua_rawgeti(l, 2, 1);
         budget.group_row = Some(1);
-        let first = request(l, budget)?;
+        let first = request(l, budget, format)?;
         let mut sweeps = usize::from(first.group_is_sweep(budget)?);
-        let mut total = budget.field("exclude", exclusions(l, ARENA))?;
+        let mut total = budget.field("exclude", exclusions(l, ARENA, format))?;
         ffi::lua_pop(l, 1);
         let mut rows: [Scan<1>; M] = std::array::from_fn(|_| Scan::new(first, 0..total));
         let rows = &mut rows[..count];
-        ffi::lua_rawgeti(l, -1, 6);
+        format.shared(6, c"targets").get(l);
         ffi::lua_remove(l, -2);
         for (i, row) in rows.iter_mut().enumerate().skip(1) {
             ffi::lua_rawgeti(l, 2, (i + 1) as _);
             budget.group_row = Some(i + 1);
-            let req = request(l, budget)?;
+            let req = request(l, budget, format)?;
             if req.dim != first.dim {
                 return budget.field("dimension", Err(UNSUPPORTED));
             }
             sweeps += usize::from(req.group_is_sweep(budget)?);
-            ffi::lua_rawgeti(l, -1, 6);
-            if ffi::lua_rawequal(l, 3, -1) == 0 {
-                return budget.field("targets", Err(c"target_set"));
+            if format == Format::Compact {
+                ffi::lua_rawgeti(l, -1, 6);
+                if ffi::lua_rawequal(l, 3, -1) == 0 {
+                    return budget.field("targets", Err(c"target_set"));
+                }
+                ffi::lua_pop(l, 1);
             }
-            ffi::lua_pop(l, 1);
             let start = total;
-            total += budget.field("exclude", exclusions(l, ARENA))?;
+            total += budget.field("exclude", exclusions(l, ARENA, format))?;
             *row = Scan::new(req, start..total);
             ffi::lua_pop(l, 2);
         }
@@ -892,11 +1002,14 @@ unsafe fn group<const M: usize>(l: State, budget: &mut Budget, count: usize) -> 
         budget.reserve(n, workspace, sweeps, total)?;
         // A driver usually excludes only itself. Pack all the lists into one
         // reservation, then release it before allocating any guest tables.
-        let mut ids = vec![0; total];
+        let slot = &budget.meter.queries.excluded;
+        let mut ids = slot.take();
+        ids.reserve_exact(total);
+        ids.resize(total, 0);
         for (i, row) in rows.iter().enumerate() {
             if !row.excluded.is_empty() {
                 ffi::lua_rawgeti(l, 2, (i + 1) as _);
-                ffi::lua_rawgeti(l, -1, 8);
+                format.key(8, c"exclude").get(l);
                 budget.group_row = Some(i + 1);
                 budget.field(
                     "exclude",
@@ -906,50 +1019,68 @@ unsafe fn group<const M: usize>(l: State, budget: &mut Budget, count: usize) -> 
             }
         }
         scan::<ARENA, 1>(l, n, rows, &ids, budget)?;
-        drop(ids);
+        recycle(slot, ids);
         ffi::lua_createtable(l, count as _, 0);
         for (i, row) in rows.iter_mut().enumerate() {
-            row.push(l);
+            match format {
+                Format::Compact => row.push(l),
+                Format::Named if row.count == 0 => ffi::lua_pushboolean(l, 0),
+                Format::Named => {
+                    let names: &[&CStr] = if matches!(row.req.query, Query::Ray { .. }) {
+                        &[c"distance", c"id", c"normal"]
+                    } else {
+                        &[
+                            c"fraction",
+                            c"id",
+                            c"normal",
+                            c"source_point",
+                            c"target_point",
+                        ]
+                    };
+                    push_hit(l, &row.hits[0], row.req.dim, Some(names));
+                }
+            }
             ffi::lua_rawseti(l, -2, (i + 1) as _);
         }
         Ok(())
     }
 }
 
-unsafe fn push_hit(l: State, hit: &Hit, dim: usize) {
+unsafe fn push_hit(l: State, hit: &Hit, dim: usize, names: Option<&[&CStr]>) {
     unsafe {
         let vectors = hit.vectors();
-        ffi::lua_createtable(l, (2 + vectors.len()) as _, 0);
-        ffi::lua_pushnumber(l, hit.metric.into());
-        ffi::lua_rawseti(l, -2, 1);
+        let fields = (2 + vectors.len()) as _;
+        if names.is_some() {
+            ffi::lua_createtable(l, 0, fields);
+        } else {
+            ffi::lua_createtable(l, fields, 0);
+        }
+        let put = |i: usize| match names {
+            None => ffi::lua_rawseti(l, -2, (i + 1) as _),
+            Some(keys) => ffi::lua_rawsetfield(l, -2, keys[i].as_ptr()),
+        };
         ffi::lua_pushnumber(l, hit.id.into());
-        ffi::lua_rawseti(l, -2, 2);
+        put(1);
+        ffi::lua_pushnumber(l, hit.metric.into());
+        put(0);
         for (i, v) in vectors.iter().enumerate() {
             ffi::lua_createtable(l, dim as _, 0);
             for (j, x) in v[..dim].iter().enumerate() {
                 ffi::lua_pushnumber(l, (*x).into());
                 ffi::lua_rawseti(l, -2, (j + 1) as _);
             }
-            ffi::lua_rawseti(l, -2, (i + 3) as _);
+            put(i + 2);
         }
     }
 }
 
 // Only installed by Vm::new, whose boxed Meter outlives every protected
-// call. The trusted wrapper supplies the phase bit, never a guest grant.
+// call. Only the trusted wrapper supplies the phase bit or a checked group.
 pub(crate) unsafe extern "C-unwind" fn query(l: State) -> i32 {
     unsafe {
         let meter = &*(*ffi::lua_callbacks(l)).userdata.cast::<Meter>();
         let before = meter.remaining();
-        let mut budget = Budget {
-            meter,
-            requests: 1,
-            targets: None,
-            cost: 0,
-            refused: None,
-            group_row: None,
-            workspace: 0,
-        };
+        let mut budget = Budget::new(meter);
         let result = cast(l, &mut budget);
         if ffi::lua_toboolean(l, 1) != 0 {
             crate::game::Diagnostics::query(
@@ -976,5 +1107,34 @@ pub(crate) unsafe extern "C-unwind" fn query(l: State) -> i32 {
             ffi::lua_pushnil(l);
         }
         2
+    }
+}
+
+#[test]
+fn optional_box_normals_preserve_distance_bits() {
+    let bits = |entry: Option<(f32, [f32; 3])>| entry.map(|(t, _)| t.to_bits());
+    for (dim, body) in [
+        (2, Body::rect([0.0; 3], [1.0; 3], 0.75)),
+        (
+            3,
+            Body::cuboid([0.0; 3], [1.0; 3], [0.25, 0.5, 0.0, 1.0]).unwrap(),
+        ),
+    ] {
+        for side in [-1.0, 1.0] {
+            for (origin, direction) in [
+                ([2.0 * side, 1.0, 0.0], [-side, 0.0, 0.0]),
+                ([2.0 * side, 2.0, 0.0], [-side, -1.0, 0.0]),
+                ([0.0; 3], [side, -1.0, 0.0]),
+                ([1.5 * side, -5e5, 0.0], [-1e-6 * side, 1.0, 0.0]),
+            ] {
+                let ray = BoxRay::new(dim, origin, direction).unwrap();
+                for limit in [0.0, 1.0_f32.next_down(), 1.0, 1.0_f32.next_up(), 1e6] {
+                    let bounds = |normal| ray.cast([-1.0; 3], [1.0; 3], limit, normal);
+                    assert_eq!(bits(bounds(false)), bits(bounds(true)));
+                    let posed = |normal| body.ray(&ray, limit, normal).unwrap();
+                    assert_eq!(bits(posed(false)), bits(posed(true)));
+                }
+            }
+        }
     }
 }

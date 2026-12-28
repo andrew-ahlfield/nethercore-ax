@@ -195,6 +195,122 @@ fn admission_and_recovery() {
         bad,err = ax.query(drop)
         assert(not bad and err=="invalid")
     "#;
+    // Both ray forms used to return 4.346 m from 16 cm beyond the deck.
+    let deck = r#"
+        local p = {}
+        for _,x in ipairs({{-18,-18.5},{18,-18.5},{29.5,-10},{29.5,-6},
+                            {23,-1.75},{-23,-1.75},{-29.5,-6},{-29.5,-10}}) do
+            for _,y in ipairs({0,-.5}) do table.insert(p,{x[1],y,x[2]}) end
+        end
+        local t = {{"hull",71,2,{0,0,0},p}}
+        local function check(z, expected)
+            local origin, down = {0,4,z},{0,-1,0}
+            local shot = {"ray",3,origin,down,5,t,2,{},1}
+            local named = {origin=origin,direction=down,distance=5,
+                           mask=2,exclude={},limit=1,normal=true}
+            local h = assert(ax.query_group({dimension=3,targets=t,rays={named}}))[1]
+            local hits = assert(ax.query({shot}))[1]
+            assert((h and h.distance or nil) == expected)
+            assert((hits[1] and hits[1][1]) == expected)
+        end
+        check(-18.66, nil)
+        check(-18.34, 4)
+    "#;
+    let tangency = r#"
+        local points = {}
+        for x=-1,1,2 do for y=-1,1,2 do for z=-1,1,2 do
+            table.insert(points,{x,y,z})
+        end end end
+        local t = {{"hull",7,1,{0,0,0},points}}
+        local shot = {"ray",3,{0,2,0},{0,-1,0},1,t,1,{},1,"normal"}
+        local h = assert(ax.query(shot))[1]
+        assert(h and h[1]==1 and h[2]==7 and h[3][2]==1)
+        shot[5]=1-1/16777216
+        assert(not ax.query(shot)[1])
+        local pos = {0,0,0}
+        local q = {"overlap",3,pos,1,{0,0,0},t,1,{},1}
+        for _,shape in ipairs({1,{"box",{1,1,1},{0,0,0,1}}}) do
+            q[4]=shape
+            pos[1]=2
+            assert(ax.query(q)[1][2]==7)
+            pos[1]=2+1/4194304
+            assert(not ax.query(q)[1])
+        end
+        -- A quarter turn puts the long dimension on world Z.
+        for _,v in ipairs(points) do v[1]*=4 end
+        t[1][6]={0,1,0,1}
+        shot[3],shot[5]={0,2,3},2
+        assert(ax.query(shot)[1][2]==7)
+        pos[1],pos[3]=0,3
+        assert(ax.query(q)[1][2]==7)
+        t[1][6]=nil
+        assert(not ax.query(shot)[1] and not ax.query(q)[1])
+    "#;
+    let named = r#"
+        for dim = 2, 3 do
+            local function v(x,y,z) return if dim == 2 then {x,y} else {x,y,z} end
+            local o, d = v(0,0,0), v(1,0,0)
+            local box = {"box",v(.5,.5,.5),if dim == 2 then 0 else {0,0,0,1}}
+            local t = {{"box",7,1,v(2,-1,-1),v(4,1,1)}, {"box",9,1,v(2,-1,-1),v(4,1,1)}}
+            local rows, compact = {}, {}
+            for i = 16, 1, -1 do
+                local mask = if i % 4 == 0 then 2 else 1
+                local skip = if i % 3 == 0 then {7,7} else {}
+                local normal = i % 5 ~= 0
+                if i % 2 == 1 then
+                    rows[i] = {origin=o,direction=d,distance=2,mask=mask,exclude=skip,limit=1,normal=normal}
+                    compact[i] = {"ray",dim,o,d,2,t,mask,skip,1,if normal then "normal" else nil}
+                else
+                    local start = if i == 6 then v(3,0,0) else o
+                    local motion = v(4,0,0)
+                    rows[i] = {origin=start,body=box,motion=motion,mask=mask,exclude=skip,limit=1}
+                    compact[i] = {"sweep",dim,start,box,motion,t,mask,skip,1}
+                end
+            end
+            local g = {dimension=dim,targets=t,rows=rows}
+            local hits = assert(ax.query_group(g))
+            local ref = assert(ax.query(compact))
+            local function same(v,w)
+                if w == nil then return v == nil end
+                if #v ~= dim then return false end
+                for k = 1, dim do if v[k] ~= w[k] then return false end end
+                return true
+            end
+            assert(#hits == 16)
+            for i = 1, 16 do
+                local h,r = hits[i],ref[i][1]
+                if r == nil then
+                    assert(h == false)
+                else
+                    assert(h.id == r[2] and h[1] == nil and same(h.normal,r[3]))
+                    assert(same(h.source_point,r[4]) and same(h.target_point,r[5]))
+                    if i % 2 == 1 then
+                        assert(h.distance == r[1] and h.fraction == nil)
+                    else
+                        assert(h.fraction == r[1] and h.distance == nil)
+                    end
+                end
+            end
+            hits[1].normal[1] = 123
+            assert(hits[3].normal[1] == -1 and ax.query_group(g)[1].normal[1] == -1)
+            local function reject(key, slot, bad, reason)
+                local r,q = rows[2],compact[2]
+                local old = r[key]
+                r[key],q[slot] = bad,bad
+                local hits,why,detail = ax.query_group(g)
+                local ref,status = ax.query(compact)
+                assert(not hits and not ref and why == reason and status == why)
+                assert(detail == "row 2." .. key .. " (" .. why .. ")")
+                r[key],q[slot] = old,old
+            end
+            reject("origin",3,false,"invalid")
+            reject("body",4,1,"unsupported")
+            reject("motion",5,{},"invalid")
+            reject("mask",7,-1,"invalid")
+            reject("exclude",8,{0},"invalid")
+            reject("limit",9,2,"unsupported")
+        end
+    "#;
     let grouped_rays = r#"
         local t = {{"box",1,1,{1,0},{2,1}},{"box",2,2,{3,0},{4,1},0}}
         local rays = {}
@@ -250,6 +366,15 @@ fn admission_and_recovery() {
         for i=1,16 do batch[i] = q end
         assert(not ax.query(batch)[16][1])
     "#;
+    // Rays and box sweeps in the same group share one world bound per hull.
+    let mixed = hulls.to_owned()
+        + r#"
+        local ray = {"ray",3,{-1,0,2},{1,0,0},2,t,1,{},1}
+        local box = {"sweep",3,{-1,0,2},{"box",{.5,.5,.5},{0,0,0,1}},{2,0,0},t,1,{},1}
+        for i=1,16 do batch[i] = if i%2==0 then box else ray end
+        local hits = assert(ax.query(batch))
+        assert(not hits[1][1] and not hits[16][1])
+    "#;
     let ball_batch = r#"
         local t = {}
         for i=1,16 do t[i] = {"ball",i,1,{1,0},1} end
@@ -276,10 +401,14 @@ fn admission_and_recovery() {
             4,
         ),
         ("crossing", crossing, 0),
+        ("deck", deck, 0),
+        ("tangency", tangency, 0),
         ("grouped-rays", grouped_rays, 0),
+        ("named", named, 0),
         ("rebounds", rebounds, 0),
         ("hull-room", &hull_room, 0),
         ("hull-sweeps", &hull_sweeps, 0),
+        ("hull-mixed", &mixed, 0),
         ("hull-over", &hull_room.replace("i=1,600", "i=1,2000"), 4),
         (
             "driving-over",
@@ -336,7 +465,7 @@ fn admission_and_recovery() {
             "salvos-at" => assert_eq!(scratch["peak"], 2 * 64 * 4 + 192),
             "grouped-rays" | "rebounds" => assert_eq!(scratch["peak"], 3_328),
             "hull-room" => assert_eq!(scratch["peak"], 3_328 + 600 * 12),
-            "hull-sweeps" => assert_eq!(scratch["peak"], 3_328 + 864 + 600 * 12),
+            "hull-sweeps" | "hull-mixed" => assert_eq!(scratch["peak"], 3_328 + 864 + 600 * 12),
             _ => {}
         }
         if exit == 4 {
@@ -356,9 +485,62 @@ fn admission_and_recovery() {
 }
 
 #[test]
+fn ray_pair_work() {
+    // Each of the 32 hulls is decoded and filtered, even when masked.
+    // Each selected hull builds bounds once for all 16 requests.
+    let body = r#"
+        local p = {{-1,-1,-1},{-1,-1,1},{-1,1,-1},{-1,1,1},
+                   {1,-1,-1},{1,-1,1},{1,1,-1},{1,1,1}}
+        local t, rays = {}, {}
+        for i=1,32 do t[i] = {"hull",i,1,{0,0,4*i},p} end
+        local r = {"ray",3,{-2,0,0},{1,0,0},4,t,1,{},1}
+        for i=1,16 do rays[i]=r end
+        local hits = assert(ax.query(rays))
+        assert(hits[16][1]==nil)
+    "#;
+    let c = Case::new("ray-pair-work");
+    let work = |name: &str, body: &str, points| {
+        c.export(
+            CART,
+            &format!(
+                "return {{init=function() end,draw=function() end,update=function() {body} end}}"
+            ),
+        );
+        let r = c.run(name, "2", "--neutral", 0);
+        assert_eq!(r["limits"]["query_scratch"]["peak"], 3_328 + points * 12);
+        r["limits"]["peak_update_work"].as_u64().unwrap()
+    };
+    let balls = body.replace(r#""hull",i,1,{0,0,4*i},p"#, r#""ball",i,1,{0,0,4*i},1"#);
+    for (shape, rows, points) in [("hull", body, 8), ("ball", balls.as_str(), 0)] {
+        let masked = work(
+            &format!("{shape}-masked"),
+            &rows.replace("4,t,1,", "4,t,0,"),
+            points,
+        );
+        let sparse = work(&format!("{shape}-miss"), rows, points);
+        let near = rows.replace("4*i", "4*i-4").replace("==nil", "[2]==1");
+        let hit = work(&format!("{shape}-hit"), &near, points);
+        if points != 0 {
+            // Build each bound once, then test only one hull in every row.
+            assert_eq!(sparse - masked, 32 * 8);
+            assert_eq!(hit - sparse, 16 * (2 + 2 * 8 + 1));
+        } else {
+            // Test every selected ball. Each actual hit adds one unit.
+            assert_eq!(sparse - masked, 16 * 32 * 2);
+            assert_eq!(hit - sparse, 16);
+        }
+    }
+}
+
+#[test]
 fn moved_rom_and_deep_correction() {
     ax_compile_worker();
     replay("box-ray-v2", SOURCE, false);
+    replay(
+        "ball-ray-v1",
+        include_str!("../fixtures/round_rays.luau"),
+        false,
+    );
     let lane = include_str!("../../examples/queries/balls.luau");
     replay("ball-v1", lane, true);
     replay("box-sweep-v1", lane, true);
