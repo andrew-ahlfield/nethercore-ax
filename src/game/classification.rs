@@ -352,6 +352,18 @@ fn decision(profile: &str, path: &str) -> Value {
                 "docs/core-vm.md #344",
             )
         }
+        "utf8" if game => (
+            "modified",
+            "utf8",
+            "read-only subset for text length and byte positions",
+            "docs/core-vm.md #344",
+        ),
+        "utf8.len" | "utf8.offset" if game => (
+            "modified",
+            "utf8",
+            "native scans with checked signed indices and prepaid work",
+            "docs/core-vm.md #344",
+        ),
         "tostring" if game => (
             "modified",
             "formatting",
@@ -373,7 +385,8 @@ fn decision(profile: &str, path: &str) -> Value {
         "math.abs" | "math.ceil" | "math.floor" | "math.round" | "math.clamp" | "math.min"
         | "math.max" | "math.sign" | "math.sqrt" | "math.modf" | "math.deg" | "math.rad"
         | "math.isfinite" | "math.isinf" | "math.isnan" | "math.huge" | "math.nan" | "math.e"
-        | "math.phi" | "math.sqrt2" | "math.tau" | "math.pi"
+        | "math.phi" | "math.sqrt2" | "math.tau" | "math.pi" | "math.lerp" | "math.map"
+        | "math.fmod"
             if game =>
         {
             (

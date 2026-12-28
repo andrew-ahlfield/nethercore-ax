@@ -56,11 +56,12 @@ local function format(pattern, ...)
     return string.format(pattern, ...)
 end
 
--- Luau 748 casts both slice positions to signed int before clipping.
+-- Luau 748 casts both slice or UTF-8 positions to signed int.
 -- Keep native defaults and coercion, including fractions that truncate in range.
 local INDEX_LO, INDEX_HI = -2147483649, 2147483648
-local function slice(op)
+local function slice(op, scan)
     return function(s, first, last)
+        if scan then scan(s, first, last) end
         -- A missing endpoint uses Luau's default. A failed conversion must not.
         local i = if first == nil then nil else tonumber(first)
         local j = if last == nil then nil else tonumber(last)
@@ -70,6 +71,21 @@ local function slice(op)
         end
         error("expected a signed 32-bit string index")
     end
+end
+
+-- This byte can never belong to a scalar. Ask Luau about earlier starts
+-- in the original string so even a clipped scalar keeps its error position.
+local function scalar_count(s, first, last)
+    local bad = type(s) == "string" and string.find(s, "\255", first, true)
+    if bad then
+        local stop = math.modf(last or -1)
+        if stop < 0 then stop += #s + 1 end
+        if bad <= stop and stop <= #s then
+            local _, earlier = utf8.len(s, first, bad - 1)
+            return nil, earlier or bad
+        end
+    end
+    return utf8.len(s, first, last)
 end
 
 local function unary(op)
@@ -184,6 +200,7 @@ local numbers = table.freeze({
     abs = math.abs, ceil = math.ceil, floor = math.floor, round = math.round,
     min = math.min, max = math.max, clamp = math.clamp, sign = math.sign,
     sqrt = math.sqrt, pow = math.pow, deg = math.deg, rad = math.rad, modf = math.modf,
+    lerp = math.lerp, map = math.map, fmod = math.fmod,
     sin = math.sin, cos = math.cos, tan = math.tan,
     asin = math.asin, acos = math.acos, atan = math.atan, atan2 = math.atan2,
     isfinite = math.isfinite, isinf = math.isinf, isnan = math.isnan,
@@ -242,7 +259,7 @@ local function copy_outcome(payload, players, team_ids, team_count)
     return {kind = kind, teams = teams, values = values}
 end
 
-return function(ctx, records, assets, assetCount, bank, tracks, skies, query, read_input, freeze_tree, env, guestChunk)
+return function(ctx, records, assets, assetCount, bank, tracks, skies, query, read_input, freeze_tree, charge_utf8, env, guestChunk)
     local defaultID, default = next(assets)
     default = default or {0, 0}
     local camera, lights
@@ -1020,6 +1037,9 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
     env.tostring = scalar_text
     env.string = table.freeze({
         len = string.len, byte = slice(string.byte), sub = slice(string.sub), format = format,
+    })
+    env.utf8 = table.freeze({
+        len = slice(scalar_count, charge_utf8), offset = slice(utf8.offset, charge_utf8),
     })
     -- Primitive method lookup must use exactly the same grants as string.*.
     local methods = getmetatable("")

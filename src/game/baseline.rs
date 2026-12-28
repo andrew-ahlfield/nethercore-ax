@@ -181,7 +181,7 @@ unsafe fn mismatch(l: State, extra: Option<&'static CStr>) -> Option<&'static CS
             }
         }
         let libraries: &[&CStr] = if game {
-            &[c"math", c"table", c"string"]
+            &[c"math", c"table", c"string", c"utf8"]
         } else if extra == Some(c"next") {
             &[c"string"]
         } else {
@@ -208,6 +208,7 @@ unsafe fn mismatch(l: State, extra: Option<&'static CStr>) -> Option<&'static CS
                         ),
                         (b"math", b"random")
                             | (b"string", b"byte" | b"sub" | b"format")
+                            | (b"utf8", b"len" | b"offset")
                             | (b"table", b"getn" | b"insert" | b"remove")
                     );
                 if guarded {
@@ -318,6 +319,7 @@ fn restore_replays_game_rng_not_document_state() {
         assert(not editor_clock and not project and not math.randomseed)
         assert(not string.rep and not ("").rep and not table.clear)
         local clone, len, fmt, label = table.clone, string.len, ("").format, tostring
+        local count, at = utf8.len, utf8.offset
         assert(random_u16 == ax.random_u16)
         return {init=function() end, draw=function() end, update=function()
             assert(not project and not editor_clock)
@@ -330,6 +332,7 @@ fn restore_replays_game_rng_not_document_state() {
             assert(copy.buttons == input.buttons)
             copy.buttons = nil
             assert(input.buttons and len(x) == 524288 and x:len() == len(x))
+            assert(count(x) == 524288 and at(x, 524288) == 524288)
             local a, b = random_u16(), math.random(0,65535)
             assert(fmt("%d:%d", a, b) == label(a)..":"..label(b))
             assert(fmt("%s", x) == x)
@@ -369,6 +372,39 @@ fn restore_replays_game_rng_not_document_state() {
             .exec()
     })
     .unwrap();
+}
+
+#[test]
+fn utf8_scans_charge_the_view_and_recover_after_refusal() {
+    use super::{Fault, Game, Stop};
+
+    let mut game = draw_tests::start(
+        r#"
+        local text = "\255ü\255Z"
+        local n, bad = utf8.len(text, "2.9", -2.9)
+        assert(n == nil and bad == 4)
+        n, bad = utf8.len(text, 3)
+        assert(n == nil and bad == 3)
+        assert(utf8.len(text, -4, 2) == 1 and utf8.len(text, -1) == 1)
+        assert(utf8.len(text, 1, -0.9) == 0)
+        local s = "\128"
+        for i=1,19 do s=s..s end
+        return {init=function() end, update=function() end, draw=function()
+            -- len fails at the first byte, but offset walks back through all of them.
+            local n, bad = utf8.len(s)
+            assert(n == nil and bad == 1 and utf8.offset(s, 0, #s) == 1)
+        end}
+        "#,
+        Delivery::Live,
+    );
+    let scans = 2 * (524288 / 64);
+    game.vm.as_mut().unwrap().spent = Game::DRAW_WORK - scans;
+    assert!(matches!(
+        game.draw(&[None]),
+        Err(Fault::Guest("draw", Some(Stop::Work)))
+    ));
+    game.vm.as_mut().unwrap().spent = 0;
+    assert!(game.draw(&[None]).unwrap()[0].work_units >= scans);
 }
 
 #[test]
@@ -902,6 +938,15 @@ fn game_operations_match_the_linked_interpreter() {
         local bytes = "Dü中\0X"
         assert(bytes.len == string.len and bytes:len() == 8 and string.len(bytes) == 8)
         assert(("\255\0\128"):len() == 3 and string.len("") == 0 and string.len(12345) == 5)
+        local count, at = utf8.len, utf8.offset
+        assert(count(bytes) == 5 and count(bytes, 2, 4) == 2 and utf8.len(123) == 3)
+        assert(at(bytes, 0, 5) == 4 and at(bytes, -2) == 7 and at(bytes, 6) == 9)
+        assert(at(bytes, -2147483648) == nil and at(bytes, 2147483647) == nil)
+        assert(bytes:sub(1, utf8.offset(bytes, "3") - 1) == "Dü")
+        local nbad, bad = count("ok\240\159\152")
+        assert(nbad == nil and bad == 3)
+        -- offset locates byte boundaries, even when len rejects the encoding.
+        assert(count("\192\128X") == nil and at("\192\128X", 2) == 3)
         local label, fmt = tostring, ("").format
         assert(label(18) == "18" and label(-0.25) == "-0.25")
         assert(label(nil) == "nil" and label(false) == "false" and label(bytes) == bytes)
@@ -970,6 +1015,24 @@ fn game_operations_match_the_linked_interpreter() {
         assert(tiny > 0 and math.sqrt(tiny) > tiny and math.ceil(tiny) == 1)
         local least = tiny / 2251799813685248
         assert(least > 0 and (-least) % 2 == -least)
+        -- Both direct and captured native calls. Rounding after each
+        -- operation matters for these thresholds and the end of a slide.
+        local blend, scale = math.lerp, math.map
+        assert(math.lerp(1, -18, 0.1) < -0.9 and math.map(1, 0, 3, 0, 5) == 5/3)
+        local p = 0.1
+        assert(blend(1, -18, p) == -0.9000000000000001)
+        assert(scale(1, 0, 3, 0, 5) > (1/3)*5)
+        assert(blend(-math.huge, 7, 1) == 7 and 1/blend(1, -0.0, 1) == -math.huge)
+        assert(blend(0, least, 0.5) == 0 and blend(1, 3, 2) == 5)
+        assert(scale(1, 2, 0, 10, 20) == 15 and scale(-1, 0, 1, 10, 20) == 0)
+        assert(math.isnan(scale(0, 0, 0, 0, 1)) and scale(1, 0, 0, 0, 1) == math.huge)
+        assert(scale(1e308, 0, 1e308, 0, 2) == math.huge)
+        local rem = math.fmod
+        assert(math.fmod(-7, 3) == -1 and rem(7, -3) == 1)
+        assert(1 / rem(-6, 3) == -math.huge and rem(-least, 2) == -least)
+        assert(rem(9007199254740992, 3) == 2 and rem(1.7976931348623157e308, least) == 0)
+        assert(rem(-1, math.huge) == -1 and math.isnan(rem(math.huge, 1)))
+        assert(math.isnan(rem(1, 0)) and tostring(rem(0, 0)) == "nan")
         local t, d = {-7}, 3
         t[1] %= d
         assert(t[1] == 2 and '7' % -d == -2 and -7 % -3 == -1)
