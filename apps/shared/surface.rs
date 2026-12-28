@@ -4,8 +4,8 @@ use ax_core::cartridge::{
     budget::{Budgets, Pool, Reservation},
 };
 use ax_graphics::{
-    Geometry, ImageViews, Layers, Material, Mesh, MeshOrder, MeshPipelines, MeshRenderer, Skinning,
-    Surface,
+    Geometry, ImageViews, Layers, Material, Mesh, MeshLayout, MeshOrder, MeshPipelines,
+    MeshRenderer, Skinning, Surface,
     canvas::{self, Bitmap},
     display::Display,
 };
@@ -391,6 +391,19 @@ pub struct MeshUploads<'device, 'data, 'budget> {
     pub image_staging: usize,
 }
 
+fn skinning(mesh: &StaticMesh<'_>, skin: Skinning) -> Skinning {
+    if mesh.has_weights() {
+        skin
+    } else {
+        Skinning::Static
+    }
+}
+
+fn filters(mesh: &StaticMesh<'_>) -> [bool; 2] {
+    mesh.material
+        .map_or([false; 2], |m| [m.linear, m.min_linear.unwrap_or(m.linear)])
+}
+
 impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
     pub fn new<I>(
         device: &'d w::Device,
@@ -447,9 +460,28 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
                 }
             }
         }
-        let uniforms = assets()
-            .filter(|a| a.borrow().material.is_some_and(|m| m.needs_uniform()))
-            .count();
+        // Only imported materials can transmit. Include every finish before
+        // uploading the first mesh, even if that mesh itself is opaque.
+        let mut glass = std::collections::BTreeSet::new();
+        let mut uniforms = 0;
+        for asset in assets() {
+            let mesh = asset.borrow();
+            let Some(m) = mesh.material else { continue };
+            let authored = m.needs_uniform();
+            uniforms += usize::from(authored);
+            if m.transmission.is_some() {
+                glass.insert(if mesh.has_surface() {
+                    MeshLayout::surface(
+                        mesh.images.is_some(),
+                        filters(mesh),
+                        authored,
+                        skinning(mesh, skin),
+                    )
+                } else {
+                    MeshLayout::smooth(authored)
+                });
+            }
+        }
         if uniforms != 0 {
             required += size_of::<ax_graphics::MaterialUniform>();
             total += uniforms * size_of::<ax_graphics::MaterialUniform>();
@@ -460,7 +492,7 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
             budgets,
             staging,
             skin,
-            pipelines: MeshPipelines::new(device),
+            pipelines: MeshPipelines::for_installation(device, glass),
             directory,
             scope,
             mesh_uploads: 0,
@@ -489,11 +521,7 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
     where
         'b: 'm,
     {
-        let skin = if asset.has_weights() {
-            self.skin
-        } else {
-            Skinning::Static
-        };
+        let skin = skinning(asset, self.skin);
         let bytes = asset.geometry();
         let split = asset.vertices().len();
         let first = self.directory.owner(index, Stream::Geometry(split, bytes));
@@ -596,15 +624,8 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
         self.staging
             .stage(upload_bytes + uniform.as_ref().map_or(0, size_of_val))?;
         let (renderer, mut mesh) = if asset.has_surface() {
-            self.pipelines.surface(
-                geometry,
-                images,
-                asset
-                    .material
-                    .map_or([false; 2], |m| [m.linear, m.min_linear.unwrap_or(m.linear)]),
-                uniform.as_ref(),
-                skin,
-            )
+            self.pipelines
+                .surface(geometry, images, filters(asset), uniform.as_ref(), skin)
         } else if asset.has_normals() {
             self.pipelines.smooth(geometry, uniform.as_ref())
         } else {
@@ -696,7 +717,7 @@ pub fn device(
     check: bool,
     failed: impl Fn() + Clone + Send + Sync + 'static,
 ) -> Result<(w::Adapter, w::Device, w::Queue)> {
-    select_device(instance, surface, check, false, failed)
+    select_device(instance, surface, check, false, move |_| failed())
 }
 
 pub fn select_device(
@@ -704,7 +725,7 @@ pub fn select_device(
     surface: Option<&w::Surface<'_>>,
     check: bool,
     software: bool,
-    failed: impl Fn() + Clone + Send + Sync + 'static,
+    failed: impl Fn(&'static str) + Clone + Send + Sync + 'static,
 ) -> Result<(w::Adapter, w::Device, w::Queue)> {
     let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
         force_fallback_adapter: software,
@@ -740,7 +761,7 @@ pub fn limits() -> w::Limits {
 pub fn open_adapter(
     adapter: w::Adapter,
     timing: bool,
-    failed: impl Fn() + Clone + Send + Sync + 'static,
+    failed: impl Fn(&'static str) + Clone + Send + Sync + 'static,
 ) -> Result<(w::Adapter, w::Device, w::Queue)> {
     let timestamps = w::Features::TIMESTAMP_QUERY | w::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
     let mut request = w::DeviceDescriptor {
@@ -753,8 +774,16 @@ pub fn open_adapter(
     let (device, queue) =
         pollster::block_on(adapter.request_device(&request)).map_err(|_| "device")?;
     let error = failed.clone();
-    device.on_uncaptured_error(Arc::new(move |_| error()));
-    device.set_device_lost_callback(move |_, _| failed());
+    // Backend messages can contain arbitrary labels and paths. Only forward
+    // the category, even when an error is followed by loss of the device.
+    device.on_uncaptured_error(Arc::new(move |cause| {
+        error(match cause {
+            w::Error::OutOfMemory { .. } => "GPU out of memory",
+            w::Error::Validation { .. } => "GPU validation error",
+            w::Error::Internal { .. } => "Internal GPU error",
+        })
+    }));
+    device.set_device_lost_callback(move |_, _| failed("GPU device lost"));
     Ok((adapter, device, queue))
 }
 

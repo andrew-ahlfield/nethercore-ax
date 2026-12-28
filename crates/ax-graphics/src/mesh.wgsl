@@ -1,8 +1,8 @@
 struct Directional { toward: vec3f, radiance: vec3f }
 struct Frame {
-    clip: mat4x4f, eye: vec3f, joints: u32, mode: u32, words_rgb: u32, shadow_start: u32, viewport: u32,
-    ambient: vec3f, count: u32, suns: array<Directional, 4>,
-    sky_rgb: vec3f, sky_id: u32, sky_rotation: vec2f, fog_range: vec2f,
+    clip: mat4x4f, eye: vec3f, joints: u32, mode: u32, local_words: u32, shadow_start: u32, viewport: u32,
+    fog_range: vec2f, sky_rotation: vec2f, ambient: vec3f, count: u32,
+    sky_rgb: vec3f, sky_fog: u32, suns: array<Directional, 4>,
 }
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<storage, read> palettes: array<mat4x4f>;
@@ -180,20 +180,27 @@ fn overrides(s: Surface) -> Factors {
     }
     return Factors(1, 1, 0, 0u, 0u, 0u, 0u, 0u, vec3f(0));
 }
+fn geometric_normal(n: vec3f) -> vec3f {
+    return n * inverseSqrt(max(dot(n, n), 1e-12));
+}
 @fragment fn fragment(s: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let f = overrides(s);
-    return shade(s, f, vec4f(1), vec3f(1), vec3f(0,0,1), f.light, transmission(f), default_settings, front);
+    return shade(s, f, vec4f(1), vec3f(1), geometric_normal(s.normal), f.light, transmission(f), default_settings, front);
 }
 @fragment fn authored_solid(s: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let f = overrides(s);
-    return shade(s, f, vec4f(1), vec3f(1), vec3f(0,0,1), f.light, transmission(f), settings(s), front);
+    return shade(s, f, vec4f(1), vec3f(1), geometric_normal(s.normal), f.light, transmission(f), settings(s), front);
 }
 fn normal_map(c: vec3f) -> vec3f {
     // Reserve exact zero in the two lateral lanes for conventional flat maps.
     return vec3f(select(2*c.xy-1, vec2f(0), round(255*c.xy) == vec2f(128)), 2*c.z-1);
 }
 // Thin glass uses linear red, including when it shares the color layer.
-fn transmission(f: Factors) -> f32 { return unpack2x16unorm(f.flags).y; }
+// One choice per installed layout. Color overrides can turn glass off.
+override allows_transmission: bool = true;
+fn transmission(f: Factors) -> f32 {
+    return select(0., unpack2x16unorm(f.flags).y, allows_transmission);
+}
 fn transmission_map(f: Factors) -> u32 { return (f.flags >> 8u) & 15u; }
 fn image_uv(s: Surface, rect: bool) -> vec2f {
     if !rect { return s.uv; }
@@ -260,6 +267,7 @@ fn base_sample(f: Factors, p: Sampling, nearest: bool) -> vec4f {
     return vec4f(1);
 }
 fn transmission_sample(f: Factors, p: Sampling) -> f32 {
+    if !allows_transmission { return 0.; }
     let layer = transmission_map(f);
     if layer == 0u { return transmission(f); }
     return transmission(f) * sample_layer(glass_map, layer, p).r;
@@ -281,7 +289,7 @@ fn mapped_surface(s: Surface, front: bool, nearest: bool, p: Coordinates, author
     let rgba = base_sample(f, p.base, nearest);
     var orm = vec3f(1);
     var light = f.light;
-    var direction = vec3f(0,0,1);
+    var normal = geometric_normal(s.normal);
     if f.emissive != 0u {
         if f.emissive == f.base && p.shared_color { light *= rgba.rgb; }
         else { light *= sample_color(emission_map, f.emissive, p.emissive, nearest).rgb; }
@@ -301,7 +309,14 @@ fn mapped_surface(s: Surface, front: bool, nearest: bool, p: Coordinates, author
         let divisor = max(1.0, abs(scale));
         let mapped = decoded * vec3f(scale / divisor, scale / divisor, 1 / divisor);
         // A flat texel stays flat even if its rescaled Z underflows.
-        if scale != 0.0 && dot(mapped, mapped) > 0.0 { direction = mapped; }
+        let direction = select(vec3f(0,0,1), mapped, scale != 0.0 && dot(mapped, mapped) > 0.0);
+        let projected = s.tangent.xyz - normal * dot(normal, s.tangent.xyz);
+        let t2 = dot(projected, projected);
+        if t2 >= 1e-12 && dot(s.normal, s.normal) >= 1e-12 {
+            let t = projected * inverseSqrt(t2);
+            let b = sign(s.tangent.w) * cross(normal, t);
+            normal = normalize(mat3x3f(t,b,normal) * direction);
+        }
     }
     var spec = authored_maps;
     let ids = spec.maps;
@@ -316,7 +331,7 @@ fn mapped_surface(s: Surface, front: bool, nearest: bool, p: Coordinates, author
         else { strength = sample_layer(strength_map, ids.y, p.strength).a; }
     }
     spec.specular *= vec4f(tint.rgb, strength);
-    return shade(s, f, rgba, orm, direction, light, transmission_sample(f, p.glass), spec, front);
+    return shade(s, f, rgba, orm, normal, light, transmission_sample(f, p.glass), spec, front);
 }
 
 fn coverage(s: Surface, f: Factors, sampled: f32, back: bool) -> f32 {
@@ -362,9 +377,9 @@ fn visibility(position: vec3f, key: u32) -> f32 {
     if !any(match_key) { return 1; }
     let layer = dot(select(vec4u(0), vec4u(0,1,2,3), match_key), vec4u(1));
     let at = frame.shadow_start + 4u * layer;
-    let project = mat4x4f(bitcast<vec4f>(grid[at]), bitcast<vec4f>(grid[at+1u]),
-                         bitcast<vec4f>(grid[at+2u]), bitcast<vec4f>(grid[at+3u]));
-    let clip = project * vec4f(position, 1);
+    // Multiply directly to avoid a second live matrix in each light loop.
+    let clip = mat4x4f(bitcast<vec4f>(grid[at]), bitcast<vec4f>(grid[at+1u]),
+                       bitcast<vec4f>(grid[at+2u]), bitcast<vec4f>(grid[at+3u])) * vec4f(position, 1);
     if clip.w <= 0 || clip.z < 0 || any(abs(clip.xy) > clip.ww) { return 1; }
     let uv = clip.xy / clip.w * vec2f(0.5,-0.5) + 0.5;
     // A receiver beyond the last directional caster still sees that
@@ -422,17 +437,6 @@ fn local_light(b: Brdf, s: Surface, index: u32) -> vec3f {
     }
     return visibility(-delta, 5u + index) * direct_light(b, l, power.rgb * falloff);
 }
-// Pair adjacent tent weights into one bilinear read. Each tap returns
-// the offset from the pixel center and total weight on that axis.
-fn tent(i: i32, radius: f32) -> vec2f {
-    if i == 0 { return vec2f(0, 1+radius); }
-    let x = f32(2*abs(i)-1);
-    let first = radius-(x-1);
-    let second = max(0., radius-x);
-    let total = first + second;
-    return vec2f(sign(f32(i)) * (x + second/total), total);
-}
-
 // Thin, parallel-sided glass has no displacement. Filter the same view's
 // linear scene before exposure. Clamp samples to the active rectangle.
 fn behind(pixel: vec2f, alpha: f32) -> vec3f {
@@ -440,74 +444,72 @@ fn behind(pixel: vec2f, alpha: f32) -> vec3f {
     let radius = min(4., alpha * extent.y / 540.);
     if radius < 0.001 { return textureLoad(backdrop, vec2i(pixel), 0).rgb; }
     let size = vec2f(textureDimensions(backdrop));
-    let pairs = i32(ceil(radius * 0.5));
+    // A radius up to four needs one or two bilinear pairs per side.
+    // Walk the same 3x3 or 5x5 taps in row order without nested loops.
+    let pairs = select(1, 2, radius > 2.);
+    let taps = select(9, 25, radius > 2.);
     var sum = vec4f(0);
-    for (var y = -pairs; y <= pairs; y++) {
-        let v = tent(y, radius);
-        for (var x = -pairs; x <= pairs; x++) {
-            let u = tent(x, radius);
-            let p = clamp(pixel + vec2f(u.x,v.x), vec2f(0.5), extent-0.5);
-            let color = textureSampleLevel(backdrop, sky_sampler, p/size, 0).rgb;
-            sum += u.y * v.y * vec4f(color, 1);
-        }
+    var ij = vec2i(-pairs);
+    for (var i = 0; i < taps; i++) {
+        let x = vec2f(2*abs(ij)-1);
+        let first = radius-(x-1);
+        let second = max(vec2f(0), radius-x);
+        let total = first + second;
+        // The center has zero offset and a single unpaired weight.
+        let offset = sign(vec2f(ij)) * (x + second/total);
+        let weight = select(total, vec2f(1+radius), ij == vec2i(0));
+        let p = clamp(pixel + offset, vec2f(0.5), extent-0.5);
+        let color = textureSampleLevel(backdrop, sky_sampler, p/size, 0).rgb;
+        sum += weight.x * weight.y * vec4f(color, 1);
+        ij.x++;
+        if ij.x > pairs { ij = vec2i(-pairs, ij.y + 1); }
     }
     return sum.rgb / sum.a;
 }
 
-// Fog only the light from this surface. The portion it transmits already
-// includes the air in front of the background. Additive light blocks no air.
-fn fogged(color: vec3f, through: vec3f, metres: f32) -> vec3f {
-    let start = frame.fog_range.x;
-    let finish = frame.fog_range.y;
-    if finish == 0.0 { return color; }
-    let amount = saturate((metres - start) / (finish - start));
-    let air = unpack4x8unorm(frame.words_rgb).wzy;
-    return mix(color, air * (1 - through), amount);
-}
-
-fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, light: vec3f, weight: f32, spec: Settings, front: bool) -> vec4f {
+fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, normal: vec3f, light: vec3f, weight: f32, spec: Settings, front: bool) -> vec4f {
     let base = s.base_metal.rgb * rgba.rgb * select(vec3f(1), s.color.rgb, (f.flags & 1u) != 0u);
     let m = s.base_metal.a * orm.b;
     // Position-only and posed reliefs use the deformed face, not a constant +Z.
     // Differentiate only first-order interpolants, before any divergent return.
     let face = cross(dpdy(s.point), dpdx(s.point));
     let length2 = dot(s.normal, s.normal);
-    var unit = s.normal * inverseSqrt(max(length2, 1e-12));
-    if f.normal != 0u {
-        let projected = s.tangent.xyz - unit * dot(unit, s.tangent.xyz);
-        let t2 = dot(projected, projected);
-        if t2 >= 1e-12 && length2 >= 1e-12 {
-            let t = projected * inverseSqrt(t2);
-            let b = sign(s.tangent.w) * cross(unit, t);
-            unit = normalize(mat3x3f(t,b,unit) * direction);
-        }
-    }
     // Mirroring the world also reverses winding. Reverse the fully mapped
     // normal on a two-sided back, and discard culled fragments before depth.
     let back = front == (s.offset_sign.w < 0);
-    unit = select(unit, -unit, back && (f.flags & 4u) != 0u);
+    let unit = select(normal, -normal, back && (f.flags & 4u) != 0u);
     let dx = dpdxFine(unit); let dy = dpdyFine(unit);
     let opacity = coverage(s, f, rgba.a, back);
     if opacity == 0 { discard; }
-    // Perspective rays start at the eye. Orthographic rays start on the
-    // eye plane, so moving sideways at fixed depth does not add distance.
+    let flat = frame.mode == 0 || s.specular < 0;
+    let unlit = flat || (f.flags & 64u) != 0u;
+    let fog = frame.fog_range.y != 0.0;
+    // Clear unlit surfaces need neither the eye ray nor lighting.
     let parallel = all(vec3f(frame.clip[0].w, frame.clip[1].w, frame.clip[2].w) == vec3f(0));
-    let to_eye = (frame.eye - s.offset_sign.xyz) - s.point;
-    var ray = select(to_eye, -transpose(frame.clip)[2].xyz, parallel);
-    if frame.fog_range.y != 0.0 {
-        // A distant orthographic far plane can make the squared length
-        // vanish. Keep the largest component at one before normalization.
-        let a = abs(ray);
-        ray /= max(max(a.x, a.y), a.z);
+    var v: vec3f;
+    var air: vec3f;
+    var amount = 0.;
+    if !unlit || fog {
+        // Orthographic rays start on the eye plane, perspective rays at the eye.
+        let to_eye = (frame.eye - s.offset_sign.xyz) - s.point;
+        var ray = select(to_eye, -transpose(frame.clip)[2].xyz, parallel);
+        if fog {
+            // Distant orthographic far planes can underflow the squared length.
+            let a = abs(ray);
+            ray /= max(max(a.x, a.y), a.z);
+        }
+        v = normalize(ray);
+        if fog {
+            let start = frame.fog_range.x;
+            amount = saturate((dot(to_eye, v) - start) / (frame.fog_range.y - start));
+            air = unpack4x8unorm(frame.sky_fog).wzy;
+        }
     }
-    let v = normalize(ray);
-    let metres = dot(to_eye, v);
-    if frame.mode == 0 || s.specular < 0 {
-        return vec4f(fogged(s.base_metal.rgb, vec3f(0), metres), 1);
-    }
-    if (f.flags & 64u) != 0u {
-        let color = min(base * (1 + f.glow), vec3f(65504));
-        return vec4f(fogged(color, vec3f(0), metres) * opacity, opacity);
+    if unlit {
+        var color = s.base_metal.rgb;
+        if !flat { color = min(base * (1 + f.glow), vec3f(65504)); }
+        if fog { color = mix(color, air, amount); }
+        return vec4f(color * opacity, opacity);
     }
     let n = select(unit, face * inverseSqrt(max(dot(face,face), 1e-30)), length2 < 1e-12);
     let nv = max(dot(n,v), 0.0001);
@@ -527,24 +529,28 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
     let diffuse = base * (1-weight);
     let brdf = Brdf(n, v, nv, diffuse, m, a2, fresnel);
     var direct = vec3f(0);
-    for (var i = 0u; i < frame.count; i++) {
+    for (var i = 0u; i < min(frame.count, 4u); i++) {
         let sun = frame.suns[i];
         direct += visibility(s.offset_sign.xyz + s.point, 1u + i) * direct_light(brdf, sun.toward, sun.radiance);
     }
-    let local_words = frame.words_rgb & 255u;
+    let local_words = min(frame.local_words, 4u);
     if local_words != 0u {
         let params = bitcast<vec4f>(grid[0]);
         let xy = min(vec2u(s.clip.xy * params.xy), vec2u(15,8));
         // Fragment position.w is the reciprocal of interpolated clip W.
         let slice = select((-log2(s.clip.w) - params.w) * params.z, s.clip.z * 24.0, parallel);
         let z = u32(clamp(slice, 0.0, 23.0));
-        let ids = grid[1u+xy.x] & grid[17u+xy.y] & grid[26u+z];
-        for (var word = 0u; word < local_words; word++) {
-            var bits = ids[word];
-            while bits != 0u {
-                let index = word * 32u + firstTrailingBit(bits);
+        var ids = grid[1u+xy.x] & grid[17u+xy.y] & grid[26u+z];
+        // Consume one light or advance one empty word, in ascending order.
+        var first = 0u;
+        while first < 32u * local_words {
+            if ids.x == 0u {
+                ids = ids.yzwx;
+                first += 32u;
+            } else {
+                let index = first + firstTrailingBit(ids.x);
                 direct += local_light(brdf, s, index);
-                bits &= bits - 1u;
+                ids.x &= ids.x - 1u;
             }
         }
     }
@@ -552,7 +558,7 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
     let ao = f.ao * orm.r;
     var irradiance = frame.ambient;
     var reflection = vec3f(0);
-    if frame.sky_id != 0u {
+    if (frame.sky_fog & 1u) != 0u {
         let last = f32(textureNumLevels(sky) - 1u);
         // GGX at roughness 1 and V=N samples the hemisphere uniformly.
         // Its cosine-weighted average approximates irradiance divided by pi.
@@ -563,15 +569,17 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
     }
     let indirect_diffuse = irradiance * (1 - fresnel.attenuation) * (1-m) * diffuse;
     var transmitted = vec3f(0);
-    var through = vec3f(0);
-    if weight > 0 && m < 1 {
+    if allows_transmission && weight > 0 && m < 1 {
         let reflected = reflected_fraction(fresnel.attenuation, fresnel.f90, sqrt(sqrt(a2)), nv);
-        through = base * (1 - reflected) * (1-m) * weight;
+        // The background already includes its air. Fog only the fraction
+        // blocked by the pane, preserving the reflected part.
+        air *= 1 - base * (1 - reflected) * (1-m) * weight;
         transmitted = behind(s.clip.xy, alpha) * base * (1 - reflected) * (1-m) * weight;
     }
-    // One premultiplied blend equation. Additive light has no coverage.
     let additive = (f.flags & 16u) != 0u;
-    let local = direct + emission + reflection + ao * indirect_diffuse;
-    let radiance = fogged(local, select(through, vec3f(1), additive), metres) + transmitted;
+    // Additive light fades but blocks no background.
+    var local = direct + emission + reflection + ao * indirect_diffuse;
+    if fog { local = mix(local, select(air, vec3f(0), additive), amount); }
+    let radiance = local + transmitted;
     return vec4f(min(radiance, vec3f(65504)) * opacity, select(opacity, 0., additive));
 }

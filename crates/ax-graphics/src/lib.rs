@@ -349,6 +349,18 @@ fn pipeline(
     buffers: &[Option<w::VertexBufferLayout>],
     depth_stencil: Option<w::DepthStencilState>,
 ) -> w::RenderPipeline {
+    specialized_pipeline(device, shader, entries, target, buffers, depth_stencil, &[])
+}
+
+fn specialized_pipeline(
+    device: &w::Device,
+    shader: &w::ShaderModule,
+    entries: (&str, &str),
+    target: impl Into<Option<w::ColorTargetState>>,
+    buffers: &[Option<w::VertexBufferLayout>],
+    depth_stencil: Option<w::DepthStencilState>,
+    constants: &[(&str, f64)],
+) -> w::RenderPipeline {
     let (vertex, fragment) = entries;
     let targets = [target.into()];
     device.create_render_pipeline(&w::RenderPipelineDescriptor {
@@ -374,7 +386,10 @@ fn pipeline(
         fragment: Some(w::FragmentState {
             module: shader,
             entry_point: Some(fragment),
-            compilation_options: Default::default(),
+            compilation_options: w::PipelineCompilationOptions {
+                constants,
+                ..Default::default()
+            },
             targets: if targets[0].is_some() { &targets } else { &[] },
         }),
         multiview_mask: None,
@@ -536,13 +551,18 @@ struct Frame {
     eye: [f32; 3],
     joints: u32,
     mode: u32,
-    // The light mask needs one byte (0..4 words). Store RGB24 alongside
-    // it and the two distances in the old padding after sky_rotation.
-    words_rgb: u32,
+    local_words: u32,
     shadow_start: u32,
     viewport: u32,
-    lights: Lights,
     fog_range: [f32; 2],
+    sky_rotation: [f32; 2],
+    ambient: [f32; 3],
+    count: u32,
+    sky_rgb: [f32; 3],
+    // The shader only needs sky presence. Keep it in bit zero and the
+    // linear fog color in the upper 24 bits, away from both loop bounds.
+    sky_fog: u32,
+    suns: [Directional; DIRECTIONAL_LIMIT],
 }
 
 #[derive(Clone, Copy)]
@@ -623,14 +643,45 @@ pub struct MaterialUniform {
     pub occlusion_strength: f32,
 }
 
+/// Shader entry points and vertex stride shared by all meshes of a layout.
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+pub struct MeshLayout(&'static str, &'static str, u64);
+
+impl MeshLayout {
+    pub fn smooth(authored: bool) -> Self {
+        let fragment = if authored {
+            "authored_solid"
+        } else {
+            "fragment"
+        };
+        Self("vertex", fragment, 24)
+    }
+
+    pub fn surface(images: bool, linear: [bool; 2], authored: bool, skin: Skinning) -> Self {
+        let fragment = match (images, authored, linear == [false; 2]) {
+            (false, false, _) => "fragment",
+            (false, true, _) => "authored_solid",
+            (true, false, true) => "nearest",
+            (true, false, false) => "mapped",
+            (true, true, true) => "nearest_uv",
+            (true, true, false) => "mapped_uv",
+        };
+        match skin {
+            Skinning::Static => Self("surface", fragment, 64),
+            Skinning::BindPose => Self("surface", fragment, 96),
+            Skinning::Animated => Self("skinned_surface", fragment, 96),
+        }
+    }
+}
+
 /// An installation's variants all use the same shader and target formats.
-/// The selected entry points and stride uniquely determine the vertex layout.
 pub struct MeshPipelines<'a> {
     device: &'a w::Device,
     shader: Option<(w::ShaderModule, ForwardBindings)>,
     samplers: std::collections::BTreeMap<[bool; 2], w::Sampler>,
     materials: std::collections::BTreeMap<[[u32; 4]; 18], w::Buffer>,
-    variants: std::collections::BTreeMap<(&'static str, &'static str, u64), MeshRenderer>,
+    variants: std::collections::BTreeMap<MeshLayout, MeshRenderer>,
+    glass: Option<std::collections::BTreeSet<MeshLayout>>,
 }
 
 impl<'a> MeshPipelines<'a> {
@@ -641,6 +692,19 @@ impl<'a> MeshPipelines<'a> {
             samplers: Default::default(),
             materials: Default::default(),
             variants: Default::default(),
+            glass: None,
+        }
+    }
+
+    /// Install one pipeline set per layout, including glass if any of its
+    /// materials can transmit. Standalone callers of new retain dynamic use.
+    pub fn for_installation(
+        device: &'a w::Device,
+        glass: std::collections::BTreeSet<MeshLayout>,
+    ) -> Self {
+        Self {
+            glass: Some(glass),
+            ..Self::new(device)
         }
     }
 
@@ -675,13 +739,17 @@ impl<'a> MeshPipelines<'a> {
     pub fn positions(&mut self, geometry: Geometry<'_>, skin: Skinning) -> (MeshRenderer, Mesh) {
         let attributes = w::vertex_attr_array![0=>Float32x3,4=>Uint32x4,5=>Float32x4];
         let renderer = match skin {
-            Skinning::Static => {
-                self.with_layout(("position_only", "fragment"), 12, &attributes[..1])
+            Skinning::Static => self.with_layout(
+                MeshLayout("position_only", "fragment", 12),
+                &attributes[..1],
+            ),
+            Skinning::BindPose => self.with_layout(
+                MeshLayout("position_only", "fragment", 44),
+                &attributes[..1],
+            ),
+            Skinning::Animated => {
+                self.with_layout(MeshLayout("skinned", "fragment", 44), &attributes)
             }
-            Skinning::BindPose => {
-                self.with_layout(("position_only", "fragment"), 44, &attributes[..1])
-            }
-            Skinning::Animated => self.with_layout(("skinned", "fragment"), 44, &attributes),
         };
         (renderer, Mesh::buffers(self.device, geometry))
     }
@@ -691,17 +759,10 @@ impl<'a> MeshPipelines<'a> {
         geometry: Geometry<'_>,
         data: Option<&MaterialUniform>,
     ) -> (MeshRenderer, Mesh) {
-        const STRIDE: usize = 24;
         let mut mesh = Mesh::buffers(self.device, geometry);
         mesh.uniform = data.map(|m| self.uniform(m));
-        let fragment = if data.is_some() {
-            "authored_solid"
-        } else {
-            "fragment"
-        };
         let renderer = self.with_layout(
-            ("vertex", fragment),
-            STRIDE as u64,
+            MeshLayout::smooth(data.is_some()),
             &w::vertex_attr_array![0=>Float32x3,1=>Float32x3],
         );
         (renderer, mesh)
@@ -762,36 +823,34 @@ impl<'a> MeshPipelines<'a> {
                 sampler: sampler.clone(),
             }
         });
-        let fragment = match (
-            mesh.images.is_some(),
-            material.is_some(),
-            linear == [false; 2],
-        ) {
-            (false, false, _) => "fragment",
-            (false, true, _) => "authored_solid",
-            (true, false, true) => "nearest",
-            (true, false, false) => "mapped",
-            (true, true, true) => "nearest_uv",
-            (true, true, false) => "mapped_uv",
-        };
+        let layout = MeshLayout::surface(mesh.images.is_some(), linear, material.is_some(), skin);
         let attributes = w::vertex_attr_array![0=>Float32x3,1=>Float32x3,7=>Float32x2,8=>Float32x4,9=>Float32x4,4=>Uint32x4,5=>Float32x4];
-        let renderer = match skin {
-            Skinning::Static => self.with_layout(("surface", fragment), 64, &attributes[..5]),
-            Skinning::BindPose => self.with_layout(("surface", fragment), 96, &attributes[..5]),
-            Skinning::Animated => self.with_layout(("skinned_surface", fragment), 96, &attributes),
+        let attributes = match skin {
+            Skinning::Static | Skinning::BindPose => &attributes[..5],
+            Skinning::Animated => &attributes[..],
         };
-        (renderer, mesh)
+        (self.with_layout(layout, attributes), mesh)
     }
     fn with_layout(
         &mut self,
-        entries: (&'static str, &'static str),
-        array_stride: u64,
+        layout: MeshLayout,
         attributes: &[w::VertexAttribute],
     ) -> MeshRenderer {
         let device = self.device;
         let (shader, bindings) = self.shader.get_or_insert_with(|| program(device));
-        let variant = self.variants.entry((entries.0, entries.1, array_stride));
+        let variant = self.variants.entry(layout);
         let create = || {
+            let MeshLayout(vertex, fragment, array_stride) = layout;
+            let entries = (vertex, fragment);
+            let constants = if self
+                .glass
+                .as_ref()
+                .is_some_and(|set| !set.contains(&layout))
+            {
+                &[("allows_transmission", 0.)][..]
+            } else {
+                &[]
+            };
             let instance = w::vertex_attr_array![
                 2=>Float32x4, 3=>Float32x4, 6=>Float32,
                 10=>Float32x3, 11=>Float32x3, 12=>Float32x3
@@ -829,15 +888,16 @@ impl<'a> MeshPipelines<'a> {
                 stencil: Default::default(),
                 bias: Default::default(),
             };
-            let forward = pipeline(
+            let forward = specialized_pipeline(
                 device,
                 shader,
                 entries,
                 target.clone(),
                 &buffers,
                 Some(depth.clone()),
+                constants,
             );
-            let blended = pipeline(
+            let blended = specialized_pipeline(
                 device,
                 shader,
                 entries,
@@ -853,6 +913,7 @@ impl<'a> MeshPipelines<'a> {
                     depth_write_enabled: Some(false),
                     ..depth.clone()
                 }),
+                constants,
             );
             depth.bias = w::DepthBiasState {
                 constant: 2,
@@ -865,13 +926,14 @@ impl<'a> MeshPipelines<'a> {
                 "nearest_uv" | "mapped_uv" => "cast_uv",
                 _ => unreachable!(),
             };
-            let caster = pipeline(
+            let caster = specialized_pipeline(
                 device,
                 shader,
                 (entries.0, cast),
                 None,
                 &buffers,
                 Some(depth),
+                constants,
             );
             MeshRenderer {
                 forward,
@@ -1275,11 +1337,16 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
             eye: view.eye.to_array(),
             joints: 0,
             mode: u32::from(view.lit),
-            words_rgb: 0,
+            local_words: 0,
             shadow_start: 0,
             viewport: 0,
-            lights: view.lights,
             fog_range: [0.; 2],
+            sky_rotation: view.lights.sky_rotation,
+            ambient: view.lights.ambient,
+            count: view.lights.count,
+            sky_rgb: view.lights.sky_rgb,
+            sky_fog: u32::from(view.lights.sky_index().is_some()),
+            suns: view.lights.suns,
         };
         Self {
             pass,
@@ -1310,11 +1377,11 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
         debug_assert_eq!(self.stats.draws, 0);
         self.previous = None;
         if let Some(fog) = fog {
-            self.frame.words_rgb = fog.color << 8;
+            self.frame.sky_fog |= fog.color << 8;
             self.frame.fog_range = [fog.start, fog.finish];
         }
         let lights = clusters.map_or(&[][..], |clusters| {
-            self.frame.words_rgb |= clusters.words;
+            self.frame.local_words = clusters.words;
             clusters.data.as_slice()
         });
         let mut combined;

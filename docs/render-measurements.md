@@ -142,7 +142,7 @@ The CPU `draw` receipt retains the actual allocation for all command vectors unt
 
 ## Daylight and explicit lights (#45)
 
-For the current shader, label runs `daylight-v1` with the underlying workload. Use distinct timing series from the original single-light shader. Each view upload uses 272 bytes including camera, palette stride, mode, ambient RGB, directional count, four padded direction/radiance pairs and the sky selection, tint and rotation. [Distance fog](luau-reference.md#fade-distant-scenery) shares this upload. The linear RGB24 color fits beside the local light word count. The start and finish distances occupy the eight bytes after the sky rotation. The provisional four-directional budget keeps the list in one uniform and bounds direct evaluations. Compare one through four, the fifth-light diagnostic and recovery. Per-light intensity stops at finite binary16 white. Sum contributions in binary32 before clamping the HDR target.
+For the current shader, label runs `daylight-v1` with the underlying workload. Use distinct timing series from the original single-light shader. Each view upload uses 272 bytes including camera, palette stride, mode, ambient RGB, directional count, four padded direction/radiance pairs and the sky selection, tint and rotation. [Distance fog](luau-reference.md#fade-distant-scenery) shares this upload. The linear RGB24 color shares a word with the sky presence flag. The start and finish distances precede sky rotation. The two light counts stay independent of fog color. The provisional four-directional budget keeps the list in one uniform and bounds direct evaluations. Compare one through four, the fifth-light diagnostic and recovery. Per-light intensity stops at finite binary16 white. Sum contributions in binary32 before clamping the HDR target.
 
 With no submissions, the two world-space directions toward the sources are (2,6,4) and (−4,2,−0.5). Their linear RGB radiances are (3.5,3.5,3.5) and (0.68,0.76,0.9). Ambient is (0.10,0.12,0.15). Normalize each direction before the GGX evaluation below. Add `ambient × AO × (1−F0) × (1−metallic) × base` and emission once. Ambient represents diffuse irradiance divided by π. See [Game calls](luau-reference.md#light-a-view).
 
@@ -194,6 +194,8 @@ Static and camera-only frames saved one draw and 272 upload bytes. Lighting stil
 
 The importer validates the [glTF transmission factor and texture](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/KHR_materials_transmission) alongside emission. Inspect the [ROM fields](adr/0004-cartridge-budget-and-export.md) separately from alpha. The GPU takes a UNORM16 factor and an optional layer index in unused instance flag bits. Linear red can share a layer with paint, occlusion, normal or emission. A metallic-roughness image loses its original red when combined with occlusion, so that source can need a separate layer.
 
+At installation, Console and Workshop check every material sharing a mesh layout. If none can transmit, the shader skips the backdrop filter entirely. A glass finish keeps it available for that layout, even if an opaque finish loads first. A color override can still disable transmission for one draw. Check this with [Pickup’s glass test](../tests/console.rs). The cyan pane removes red from a white wall in the clear view and from magenta fog in the other. After contact, both backgrounds return and neither view needs a copy.
+
 Console and Workshop draw opaque paint and sky, then sort [layers](#smoke-and-sparks). Before the farthest transmitting run, copy the active HDR rectangle including farther alpha and additive draws. Resume with color and depth intact. Each glass sample replaces the transmitted fraction of diffuse light with that scene filtered by base color, the nonmetallic fraction and the energy left after reflection. The dielectric reflects at fixed IOR 1.5. Direct highlights, sky reflections and emission remain. A clear sample reads one pixel. Roughness widens a tent filter up to four pixels on either side with at most 25 bilinear reads. Clamp to the active camera even on uneven splits.
 
 Coverage still controls depth. Opaque and surviving cutout samples write depth. Blends leave it unchanged. Nonzero transmission through the dielectric skips binary shadow casting at that sample. Zero-weight areas and full metal retain the ordinary shadow test. The shared picture cannot show recursive transmission. The closest depth-writing pane wins. Blended objects between panes can be absent from the picture, and intersecting bounds have the usual sorting limitation.
@@ -203,6 +205,19 @@ Budget one reusable RGBA16F copy at the largest view extent, eight bytes per pix
 ### Distance fog (#890)
 
 For a surface with local radiance `L`, fog fraction `f`, air color `H` and RGB transmission `T`, the linear result before coverage is `(1−f)L + f(1−T)H + T B`. The background `B` already includes its own fog. Opaque paint has zero transmission. Additive light contributes only `(1−f)L`. No extra scene pass or copy is needed.
+
+The same solid and blended pipelines draw clear and fogged views. Switching fog on changes the view uniform. It needs no additional pipeline, warm-up draw or backdrop copy.
+
+These release measurements used an i9-12900K and RTX 3080 on Windows. The first two columns of times compare clear [Pickup](../examples/pickup) setup before distance fog and with the shared shader. The remaining times compare CPU mesh encoding at a late fog switch with a prototype that compiled a separate pipeline on demand. All four output images matched in each comparison.
+
+| Backend | Clear setup before fog | Clear setup now | Late switch on demand | Late switch now | Repeat after resize now |
+|---|---:|---:|---:|---:|---:|
+| Vulkan | 13.4 ms | 14.5 ms | 2.15 ms | 0.20 ms | 0.09 ms |
+| DX12 | 308.3 ms | 180.7 ms | 296.02 ms | 0.42 ms | 0.18 ms |
+
+Use `check-texture` with the [two-camera Pickup check](../tests/console.rs), its dim red material, ambient light and unlit front token. For the late switch, keep both cameras clear until contact. After 118 neutral ticks, press and hold Move in both seats. Enable blue fog in both cameras on contact at tick 119. Compare `frame.mesh_encode_ns` on that tick at 640 × 256 and again at 768 × 320. Use `graphics.setup_us` for setup. Each result is the median of four fresh processes per build in alternating order with normal driver caches. Mean CPU load was 43.0% for clear setup and 39.6% for the late switch on this shared host.
+
+To check the last local light independently of the fog color, light a white mesh with a green sky and 127 out-of-range point lights. Add a red point light in range as the 128th light and swap partial blue fog between the two cameras. Removing the last light should remove only red. Removing the sky should remove only green from the mesh. Only the fogged seat should add blue. The sky background stays clear.
 
 In [the glass check](../tools/test_gltf_material.py), a cyan pane 2 m away transmits green and blue from a white wall at 4 m. The second view fades from 1 m to 5 m toward `0xff8000`. Its red comes from 25% fog at the pane. Green and blue come from the wall with 75% fog. Compare both views before tone mapping and check the magenta HUD after it.
 
