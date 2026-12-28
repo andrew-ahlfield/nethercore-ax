@@ -78,7 +78,7 @@ fn explain_stopped_pickup_and_play_again() {
         menu.select(rom.clone()).unwrap();
         button(&mut menu, "reset");
         assert!(button(&mut menu, "Enter"));
-        let result = menu.play(|_, game, schema| {
+        let result = menu.play(|_, game, schema, _| {
             let mut seats = Seats::<u8>::new(&schema, 2, 0)?;
             let mut live = Offline::new(game, schema, 2)?;
             if ticks > 0 {
@@ -157,11 +157,12 @@ fn pickup_progress_follows_profiles_and_builds() {
     // Read the actual streak marks presented to the players before any input.
     let play = |menu: &mut Launcher<'_>, rounds: &[[usize; 2]], score: bool| {
         let mut run = 0;
-        menu.play(|menu, game, schema| {
+        menu.play(|menu, game, schema, presented| {
             let mut seats = Seats::<u8>::new(&schema, 2, 0).unwrap();
             let mut live = Offline::new(game, schema, 2).unwrap();
             live.progress = menu.local_player().progress;
             let views = live.game.draw(&[Some(1), Some(2)]).unwrap();
+            *presented = true;
             let mut marks = [0; 2];
             for q in &views[0].hud {
                 if let [x, 36, 6, 3] = q.dst {
@@ -320,7 +321,7 @@ fn room_switch() {
         menu.select(path.clone()).unwrap();
         menu.event("reset", [-1.; 2], |_| unreachable!()).unwrap();
         assert!(menu.event("Enter", [-1.; 2], |_| unreachable!()).unwrap());
-        menu.play(|launcher, mut game, _| {
+        menu.play(|launcher, mut game, _, _| {
             let dir = root.join(format!("{i}-{restart}"));
             fs::create_dir(&dir).unwrap();
             let generation = Generation::default();
@@ -518,7 +519,7 @@ fn reset_and_switch() {
         menu.click("session", Some(setup));
         assert!(menu.event("Enter", [-1.; 2], |_| unreachable!()).unwrap());
         let mut launches = 0;
-        menu.play(|menu, game, schema| {
+        menu.play(|menu, game, schema, presented| {
             let mut seats = Seats::<u8>::new(&schema, menu.slots(), 0).unwrap();
             let mut live = Offline::new(game, schema, menu.slots()).unwrap();
             assert_eq!(live.game.frame(), 0);
@@ -526,6 +527,7 @@ fn reset_and_switch() {
             let slots = &[Some(1), Some(2)][..count];
             assert_eq!(live.locals, slots);
             let clean = live.game.draw(slots).unwrap();
+            *presented = true;
             let reference = initial[if sprint { count } else { 0 }].get_or_insert(clean);
             assert_eq!(&live.game.draw(slots).unwrap(), reference);
             seats.queue_sprint();
@@ -621,13 +623,14 @@ fn peer_progress() {
     println!("startup {:?} frames {}", origin.elapsed(), dir.display());
     // Feed actual Pickup updates through the peer pacing and display path.
     // Mark the boundary here; direct_peer independently proves restoration.
+    let polls = std::cell::Cell::new(0);
     let mut peer = Peer {
         work: &mut WindowWork::default(),
-        ready_route: None,
+        ready_route: Some("Direct"),
         roster: &[],
         realign: &Default::default(),
         slots: &[1, 2],
-        end_frame: Some(18),
+        end_frame: None,
         samples: &[],
         step: Box::new(|request| {
             let sample = match request {
@@ -636,7 +639,11 @@ fn peer_progress() {
                     frame.draw_peer(&mut live.game, &saved, &live.locals, screen, &budgets)?;
                     return Ok(None);
                 }
-                PeerFrame::Controls(_) | PeerFrame::Labels(_) => unreachable!(),
+                PeerFrame::Controls(false) => {
+                    polls.set(polls.get() + 1);
+                    return Ok(None);
+                }
+                PeerFrame::Controls(true) | PeerFrame::Labels(_) => unreachable!(),
             };
             let tick = live.game.frame();
             live.game.dispatch_checked(
@@ -657,6 +664,35 @@ fn peer_progress() {
             Ok(Some((tick, inspection)))
         }),
     };
+    // A hidden first prompt polls the room without claiming controls or
+    // spending the one-second retry reserved for required submissions.
+    let mut prompt = super::super::PeerDisplay {
+        required: true,
+        ..Default::default()
+    };
+    let mut pump = |seconds, size, minimized, occluded| -> Result<()> {
+        prompt.occluded = occluded;
+        let visible = prompt.visible(size, Some(minimized));
+        if !prompt.wait_for_prompt(&mut peer, visible)? {
+            prompt.refresh(&mut current, &mut peer, screen)?;
+            let now = origin + Duration::from_secs(seconds);
+            prompt.submit(&mut scene, &current, now, |_, _| Ok(()))?;
+        }
+        Ok(())
+    };
+    pump(0, [0, 0], false, false).unwrap();
+    pump(2, screen.size, true, false).unwrap();
+    pump(3, screen.size, false, true).unwrap();
+    assert_eq!(polls.get(), 3);
+    // After one real refusal, minimizing cannot disarm the deadline.
+    pump(4, screen.size, false, false).unwrap();
+    let err = pump(5, screen.size, true, false).unwrap_err();
+    assert_eq!(err.reason, "presentation_timeout");
+    assert_eq!(polls.get(), 3);
+    assert!(prompt.required);
+    peer.ready_route = None;
+    peer.end_frame = Some(18);
+    assert!(!display.wait_for_prompt(&mut peer, false).unwrap());
     let mut elapsed = Duration::ZERO;
     let mut last_pad_tick = None;
     while !display.finished(&current, peer.end_frame) {

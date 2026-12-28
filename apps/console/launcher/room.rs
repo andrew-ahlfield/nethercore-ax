@@ -245,8 +245,16 @@ impl Lobby {
         Ok(())
     }
 
+    pub(super) fn choosing_offer(&self) -> bool {
+        matches!(self.page, Page::Host)
+    }
+
+    fn active_host(&self) -> Option<&Host> {
+        self.host.as_ref().filter(|h| !h.expired())
+    }
+
     pub(super) fn active_seats(&self) -> &[u8] {
-        if self.host.as_ref().is_some_and(|host| !host.expired())
+        if self.active_host().is_some()
             && let Some(game) = &self.last
         {
             &game.owners
@@ -278,6 +286,9 @@ impl Lobby {
                         .map(|t| t.trim().chars().take(48).collect())
                         .unwrap_or_else(|| game.room_name());
                     data.set("displayName", name)?;
+                    if self.last.is_some() {
+                        digest(&menu.digest)?;
+                    }
                 }
                 "host"
             }
@@ -323,7 +334,7 @@ impl Lobby {
                 }
             }
             data.set("switch", self.addresses.len() > 1)?;
-            data.set("reuse", self.host.as_ref().is_some_and(|h| !h.expired()))?;
+            data.set("reuse", self.active_host().is_some())?;
             if let Some(g) = self.last.as_ref() {
                 data.set("last", files::hex(&g.digest)[..12].to_owned())?;
                 data.set("lastGame", super::settings::view(lua, &g.context)?)?;
@@ -516,8 +527,10 @@ impl<'a> Launcher<'a> {
         .map_err(|e| message(&e))?;
         let pending = self.stage_round(round, None).map_err(|e| message(&e))?;
         let l = &mut self.lobby;
-        let (host, listener) = match &l.host {
-            Some(h) if !h.expired() => (
+        let active = l.active_host();
+        let new_invite = active.is_none() && (l.last.is_some() || l.host.is_some());
+        let (host, listener) = match active {
+            Some(h) => (
                 h.clone(),
                 h.reopen()
                     .map_err(|_| "Cannot reopen. End the room and try again.")?,
@@ -539,14 +552,24 @@ impl<'a> Launcher<'a> {
             let values = progress
                 .as_mut()
                 .map(|p| p.launch_room(&copy.digest, &copy.owners, 0));
-            let wire = serving.share(listener, copy, stop, &names, values, |n| {
-                post(Notice::Joined(n));
-            })?;
+            let wire = serving.share(
+                listener,
+                copy,
+                stop,
+                &names,
+                values,
+                Some(&|n| {
+                    post(Notice::Joined(n));
+                }),
+            )?;
             Ok(Joined { wire, progress })
         })?);
         l.host = Some(host);
         l.offering = Some(game);
         l.page = Page::Sharing(0);
+        if new_invite {
+            self.message = "New invite. Copy it and share privately.";
+        }
         self.pending = Some(pending);
         self.waiting = true;
         Ok(())
@@ -664,7 +687,15 @@ impl<'a> Launcher<'a> {
                     return Some(false);
                 }
                 Notice::Done(Err(e)) => {
-                    self.end_offer(message(&e));
+                    self.end_offer(
+                        if matches!(self.lobby.page, Page::Connecting)
+                            && e.reason == "incompatible_setup"
+                        {
+                            "Open the host's Console release. Paste the invite again."
+                        } else {
+                            message(&e)
+                        },
+                    );
                     return Some(false);
                 }
                 Notice::Done(Ok(joined)) => {
@@ -772,6 +803,29 @@ fn room_arrivals_share_one_redraw_and_worker_exit_wakes_the_launcher() {
     assert!(!menu.poll() && menu.take_redraw());
     assert!(!menu.waiting && menu.lobby.task.is_none());
     assert!(menu.message.contains("declined"));
+}
+
+#[test]
+fn refused_guest_can_paste_the_invite_again() {
+    let budgets = crate::Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&budgets).unwrap();
+    let (event, wake) = mpsc::channel();
+    menu.set_room_wake(move || {
+        let _ = event.send(());
+    });
+    menu.lobby.page = Page::Connecting;
+    menu.waiting = true;
+    menu.lobby.task = Some(
+        Task::start(menu.lobby.wake.clone(), |_, _, _| {
+            Err(Failure::input("incompatible_setup", "peer"))
+        })
+        .unwrap(),
+    );
+    wake.recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    assert!(!menu.poll() && !menu.waiting);
+    assert!(menu.shows("host's Console release. Paste the invite again."));
+    assert!(menu.button("lan_paste").is_some());
 }
 
 #[test]
@@ -942,6 +996,10 @@ fn invite_again_after_decline_and_file_replacement() {
         let root = Path::new("examples").join(name);
         let build = build(&root).unwrap();
         std::fs::write(&path, build.bytes()).unwrap();
+        let replace = first.is_some() && !again && yes;
+        if first.is_some() {
+            assert_eq!(host.recent.len(), 1);
+        }
         if first.is_none() {
             host.select(path.clone()).unwrap();
             // Both players bring their first local profile, even with the
@@ -970,20 +1028,35 @@ fn invite_again_after_decline_and_file_replacement() {
                 winit::keyboard::KeyCode::KeyI,
             ));
             assert!(earlier.local_controls().profile.changed(0));
+        } else if replace {
+            // The old and new games have the same visible filename. Picking a
+            // replacement must not offer it or discard the confirmed build.
+            host.click("lan_resume", None);
+            host.click("open", None);
+            assert!(host.selected.is_none() && host.button("lan_again").is_some());
+            host.click("open", Some(&path));
+            assert!(!host.waiting && host.lobby.task.is_none());
+            assert!(host.shows("Same invite"));
+            let old = host.lobby.last.as_ref().unwrap().digest;
+            assert_ne!(old, host.digest);
+            assert!(host.shows(&format!("Host last build  {}", &files::hex(&old)[..12])));
+            assert!(host.shows(&format!(
+                "Start hosting  {}",
+                &files::hex(&host.digest)[..12]
+            )));
+        } else if host.button("1").is_some() {
+            host.click("1", None);
         } else {
-            assert_eq!(host.recent.len(), 1);
-            if host.button("1").is_some() {
-                host.click("1", None);
-            } else {
-                // Declining the new export leaves the old identity on file.
-                host.click("manage", None);
-                host.click("1", None);
-                assert!(host.shows("Changed"));
-                host.click("retry_game", None);
-            }
-            assert_eq!(host.selected.as_ref().unwrap().path, path);
+            // Declining the new export leaves the old identity on file.
+            host.click("manage", None);
+            host.click("1", None);
+            assert!(host.shows("Changed"));
+            host.click("retry_game", None);
         }
-        host.click("friends", None);
+        assert_eq!(host.selected.as_ref().unwrap().path, path);
+        if !replace {
+            host.click("friends", None);
+        }
         if first.is_none() {
             host.click("seat", None); // Host player 2.
             host.click("settings", None);
@@ -1003,7 +1076,9 @@ fn invite_again_after_decline_and_file_replacement() {
             host.click("players", None);
             super::tests::enter(&mut host, "Sky Pilot");
         }
-        click(&mut host, 300., 117.); // Same network
+        if !replace {
+            click(&mut host, 300., 117.); // Same network
+        }
         assert!(matches!(host.lobby.page, Page::Host));
         assert!(host.shows("Share as   export"));
         assert!(host.shows("Everyone gets your full saves"));
@@ -1169,7 +1244,7 @@ fn invite_again_after_decline_and_file_replacement() {
     let cached = guest.recent[0].path.clone();
     guest.click("1", None);
     assert_eq!(guest.digest, first.unwrap());
-    guest.start().unwrap();
+    guest.play_to_frame();
     guest.back("");
     // Do not play a different valid game under the downloaded identity.
     std::fs::copy(&path, &cached).unwrap();
@@ -1195,7 +1270,7 @@ fn invite_again_after_decline_and_file_replacement() {
     for (target, share) in [(&record, 0), (&cached, 1)] {
         let held = lock(target, share);
         guest.select(good.clone()).unwrap();
-        guest.start().unwrap();
+        guest.play_to_frame();
         guest.back("");
         assert!(guest.shows("repair") && guest.recent[0].path == cached);
         drop(held);
@@ -1210,7 +1285,7 @@ fn invite_again_after_decline_and_file_replacement() {
     assert!(guest.selected.is_none() && guest.shows("rejoin"));
     // Workshop's checked preview can also repair a managed download.
     guest.select_startup(moved.clone(), false).unwrap();
-    guest.start().unwrap();
+    guest.play_to_frame();
     guest.back("");
     assert!(!guest.shows("repair"));
     assert_eq!(guest.recent[0].path, cached);
@@ -1218,7 +1293,7 @@ fn invite_again_after_decline_and_file_replacement() {
     guest.open_library(dir.path());
     guest.click("1", None);
     assert_eq!(guest.digest, first.unwrap());
-    guest.start().unwrap();
+    guest.play_to_frame();
     guest.back("");
     assert!(moved.is_file());
     // Lose the whole library while playing an external copy. Manage must
@@ -1227,7 +1302,7 @@ fn invite_again_after_decline_and_file_replacement() {
     let offline = dir.path().join("offline");
     std::fs::rename(&library, &offline).unwrap();
     guest.select(moved.clone()).unwrap();
-    guest.start().unwrap();
+    guest.play_to_frame();
     guest.back("");
     assert!(guest.library_warning.is_some());
     std::fs::rename(offline, library).unwrap();
@@ -1244,7 +1319,7 @@ fn invite_again_after_decline_and_file_replacement() {
         guest.open_library(dir.path());
         guest.click("1", None);
         assert_eq!(guest.digest, first.unwrap());
-        guest.start().unwrap();
+        guest.play_to_frame();
         guest.back("");
     }
     guest.click("manage", None);

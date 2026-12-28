@@ -549,6 +549,17 @@ impl<'a> Launcher<'a> {
     pub fn slots(&self) -> usize {
         self.setup.as_ref().map_or(0, |(ctx, _)| ctx.teams.len())
     }
+    fn choose_multiplayer(&mut self) -> Result<()> {
+        let preset = self.preset.as_ref().ok_or("Choose a multiplayer game.")?;
+        let previous = preset.index;
+        let next = preset
+            .multiplayer()
+            .ok_or("Solo only. Open a multiplayer game.")?;
+        self.choose(Some(next), self.setup.as_ref().unwrap().0.seed)?;
+        // Browsing host options must not change the local game.
+        self.preset.as_mut().unwrap().return_to = Some(previous);
+        Ok(())
+    }
     /// Keep the compact layout readable. Spend extra height on rows before
     /// magnifying the whole interface. Paint and hit testing share this fit.
     pub fn reflow(&mut self, [w, h]: [u32; 2], dpi: f64) -> Canvas {
@@ -829,9 +840,16 @@ impl<'a> Launcher<'a> {
                     self.paste_setting(kind, &room::clipboard().unwrap_or_default())?;
                     return Ok(false);
                 }
-                b"open" => {
-                    pick(Choice::Cartridge).and_then(|path| path.map_or(Ok(()), |p| self.select(p)))
-                }
+                b"open" => pick(Choice::Cartridge).and_then(|path| {
+                    if let Some(path) = path {
+                        self.select(path)?;
+                        #[cfg(windows)]
+                        if self.lobby.choosing_offer() && self.slots() == 1 {
+                            self.choose_multiplayer()?;
+                        }
+                    }
+                    Ok(())
+                }),
                 b"session" if self.selected.is_some() => {
                     match pick(Choice::Session) {
                         Ok(Some(path)) => {
@@ -849,19 +867,14 @@ impl<'a> Launcher<'a> {
                     Ok(())
                 }
                 action @ (b"mode" | b"multiplayer") if self.setup.is_some() => {
-                    let seed = self.setup.as_ref().unwrap().0.seed;
-                    let previous = self.preset.as_ref().map(|p| p.index);
-                    let next = if action == b"multiplayer" {
-                        self.preset.as_ref().and_then(Preset::multiplayer)
+                    let result = if action == b"multiplayer" {
+                        self.choose_multiplayer()
                     } else {
-                        None
+                        self.choose(None, self.setup.as_ref().unwrap().0.seed)
                     };
-                    if let Err(e) = self.choose(next, seed) {
+                    if let Err(e) = result {
                         self.message = e;
                         self.dispatch("reset", [-1.; 2])?;
-                    } else if action == b"multiplayer" {
-                        // Browsing host options must not change the local game.
-                        self.preset.as_mut().unwrap().return_to = previous;
                     }
                     return Ok(false);
                 }
@@ -1110,14 +1123,20 @@ impl<'a> Launcher<'a> {
     // fresh media after the old window, seats and history have dropped.
     pub fn play(
         &mut self,
-        mut run: impl FnMut(&mut Self, Game, super::ActionSchema) -> Result<bool, PlayError>,
+        mut run: impl FnMut(&mut Self, Game, super::ActionSchema, &mut bool) -> Result<bool, PlayError>,
     ) -> Result<(), PlayError> {
         #[cfg(windows)]
         let mut save_warning = None;
         loop {
+            let mut presented = false;
             let result = self
                 .start()
-                .and_then(|(game, schema)| run(self, game, schema));
+                .and_then(|(game, schema)| run(self, game, schema, &mut presented));
+            // Count a displayed game even when a later frame failed or F5
+            // requested a fresh installation. Never write during the draw.
+            if presented {
+                self.remember_selection(None);
+            }
             #[cfg(windows)]
             if self.preset.is_some()
                 && let Some(progress) = &mut self.progress
@@ -1198,13 +1217,17 @@ impl<'a> Launcher<'a> {
         #[cfg(not(windows))]
         let game = launch();
         let game = game.map_err(super::Failure::from)?;
-        self.remember_selection(None);
         Ok((game, schema))
     }
     fn remember_selection(&mut self, _offered: Option<&[u8]>) {
         if let Some(selected) = self.selected.clone() {
             #[cfg(windows)]
-            let selected = if let Some(lib) = &self.library {
+            let selected = if _offered.is_none() && !selected.matches_file() {
+                // The path may have been re-exported while this game ran.
+                // Never retire an older shortcut for an unplayed replacement.
+                self.library_warning = Some("File changed or unavailable. Game not added.");
+                return;
+            } else if let Some(lib) = &self.library {
                 let Ok(saved) = lib.saved_copy(&selected, _offered, &self.recent) else {
                     self.library_warning =
                         Some("Cannot repair saved copy. Check access and retry.");
