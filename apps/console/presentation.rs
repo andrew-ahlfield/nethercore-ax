@@ -2472,19 +2472,22 @@ pub fn show(
     if let Output::Window(game, seats) = output {
         host.preview = Some((game, seats));
     }
-    let Ok(events) = EventLoop::new() else {
-        // Preserve a missing-mesh diagnosis without attributing faults at
-        // a hypothetical display size to the game.
-        if let Some((asset, _)) = &host.asset
-            && asset.mesh().is_none()
-            && let Some((game, seats)) = &mut host.preview
-            && host.frames[0]
-                .refresh(game, seats, Screen::HEADLESS, budgets)
-                .is_ok()
-        {
-            check_mesh(asset, host.frames)?;
+    let events = match super::desktop::event_loop() {
+        Ok(events) => events,
+        Err(reason) => {
+            // Preserve a missing-mesh diagnosis without attributing faults at
+            // a hypothetical display size to the game.
+            if let Some((asset, _)) = &host.asset
+                && asset.mesh().is_none()
+                && let Some((game, seats)) = &mut host.preview
+                && host.frames[0]
+                    .refresh(game, seats, Screen::HEADLESS, budgets)
+                    .is_ok()
+            {
+                check_mesh(asset, host.frames)?;
+            }
+            return Err(unsupported(reason));
         }
-        return Err(unsupported("event_loop"));
     };
     events.run_app(&mut host).map_err(|_| fault("event_loop"))?;
     finish(host)
@@ -3511,7 +3514,7 @@ impl<'a> Desktop<'a> {
     ) -> Result<Self> {
         #[cfg(test)]
         crate::compile_tests::device_boundary();
-        let events = EventLoop::new().map_err(|_| unsupported("event_loop"))?;
+        let events = super::desktop::event_loop().map_err(unsupported)?;
         let mut host = Host::new(
             asset,
             budgets,

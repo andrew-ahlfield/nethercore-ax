@@ -530,7 +530,7 @@ fn pick(_: &Window, _: Choice) -> Result<Option<PathBuf>> {
 fn run(path: Option<PathBuf>, standalone: bool) -> Result<()> {
     #[cfg(test)]
     crate::compile_tests::device_boundary();
-    let mut events = EventLoop::new().map_err(|_| "event_loop")?;
+    let mut events = event_loop()?;
     let budgets = Budgets::new(32 << 20);
     let mut desktop = Desktop {
         menu: Launcher::new(&budgets)?,
@@ -617,8 +617,27 @@ fn run(path: Option<PathBuf>, standalone: bool) -> Result<()> {
     }
 }
 
+/// Open the window system. Linux play reads each key, button and motion once
+/// from raw X11 events, which winit's Wayland backend doesn't deliver for keys
+/// and buttons. Choose X11 even inside a Wayland session, where XWayland serves it.
+pub(super) fn event_loop() -> Result<EventLoop<()>> {
+    #[cfg(target_os = "linux")]
+    {
+        use winit::platform::x11::EventLoopBuilderExtX11;
+        EventLoop::builder()
+            .with_x11()
+            .build()
+            .map_err(|_| "x11_unavailable")
+    }
+    #[cfg(not(target_os = "linux"))]
+    EventLoop::new().map_err(|_| "event_loop")
+}
+
 fn message(reason: &str) -> &'static str {
     match reason {
+        "x11_unavailable" => {
+            "Nethercore AX Console needs an X11 display. On a Wayland desktop, install or turn on XWayland and check that DISPLAY is set."
+        }
         "window" | "event_loop" => {
             "Nethercore AX Console couldn't open a window. Close other apps and try again."
         }

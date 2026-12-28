@@ -75,7 +75,7 @@ fn local_play_starts_ready_but_ignores_held_controls() {
 
 #[test]
 fn one_local_player_keeps_the_guest_slot_across_devices() {
-    use crate::local::gamepad_input::{GamepadButtons, GamepadReading};
+    use pads::{Reading, tests::*};
     let schema = ActionSchema::new(&[ax_core::input::Action {
         name: "move",
         kind: ActionKind::Button,
@@ -116,14 +116,13 @@ fn one_local_player_keeps_the_guest_slot_across_devices() {
     // Changing the controller never creates a second human or changes match identity.
     s.device(at(4), 2, key(Released)).unwrap();
     s.device(at(4), 1, mouse(Released)).unwrap();
-    s.pad_report(at(4), 0, Some(GamepadReading::default()))
-        .unwrap();
+    s.pad_report(at(4), 0, Some(Reading::default())).unwrap();
     assert_eq!(s.row(4).unwrap()[0].buttons.held, 0);
     s.pad_report(
         at(5),
         0,
-        Some(GamepadReading {
-            Buttons: GamepadButtons::A,
+        Some(Reading {
+            buttons: SOUTH,
             ..Default::default()
         }),
     )
@@ -269,7 +268,7 @@ impl Seats<u8> {
         &mut self,
         ns: u64,
         seat: usize,
-        reading: crate::local::gamepad_input::GamepadReading,
+        reading: pads::Reading,
     ) -> Result<()> {
         self.pad_report(ns, seat, Some(reading))
     }
@@ -293,18 +292,17 @@ impl Seats<u8> {
     }
 
     pub(crate) fn aim_and_guard(&mut self, tick: u64) {
-        use crate::local::gamepad_input::{GamepadButtons, GamepadReading};
+        use pads::{Reading, tests::*};
         let ns = at(tick);
         self.device(ns, 1, physical(KeyCode::ArrowRight, Pressed))
             .unwrap();
-        self.pad_report(ns, 0, Some(GamepadReading::default()))
-            .unwrap();
+        self.pad_report(ns, 0, Some(Reading::default())).unwrap();
         self.pad_report(
             ns,
             0,
-            Some(GamepadReading {
-                LeftThumbstickX: -1.,
-                Buttons: GamepadButtons::B,
+            Some(Reading {
+                sticks: [[-1., 0.], [0.; 2]],
+                buttons: EAST,
                 ..Default::default()
             }),
         )
@@ -605,8 +603,8 @@ fn restoring_either_side_of_a_swap_returns_the_default_buttons() {
 
 #[test]
 fn alternate_controls_follow_the_local_set_across_solo_and_invited_seats() {
-    use crate::local::gamepad_input::{GamepadButtons as Key, GamepadReading};
     use ax_core::input::Action;
+    use pads::{Reading, tests::*};
     let schema = ActionSchema::new(&["hit", "tag"].map(|name| Action {
         name,
         kind: ActionKind::Button,
@@ -708,16 +706,16 @@ fn alternate_controls_follow_the_local_set_across_solo_and_invited_seats() {
     assert_eq!(s.row(3).unwrap()[1].buttons.released, 1);
 
     let mut pad = ButtonCapture::default();
-    let held = GamepadReading {
-        Buttons: Key::X,
+    let held = Reading {
+        buttons: WEST,
         ..Default::default()
     };
     assert_eq!(pad.read(held), None);
-    assert_eq!(pad.read(GamepadReading::default()), None);
+    assert_eq!(pad.read(Reading::default()), None);
     assert_eq!(pad.read(held), Some(2));
     assert_eq!(
-        pad.read(GamepadReading {
-            RightTrigger: 1.,
+        pad.read(Reading {
+            triggers: [0., 1.],
             ..Default::default()
         }),
         Some(15)
@@ -726,15 +724,15 @@ fn alternate_controls_follow_the_local_set_across_solo_and_invited_seats() {
 
 #[test]
 fn four_seats_route_keyboard_mouse_and_pads_after_a_swap() {
-    use crate::local::gamepad_input::{GamepadButtons, GamepadReading};
+    use pads::{Reading, tests::*};
     let schema = focused().layout.schema;
     let mut s = Seats::<u8>::local(&schema, 4, 0).unwrap();
     s.assign(&[1, 2, 3, 4], &[4, 2, 1, 3]);
     s.inside = true;
     s.focus(0, true, state(false, false)).unwrap();
-    let neutral = Some(GamepadReading::default());
-    let down = Some(GamepadReading {
-        Buttons: GamepadButtons::A,
+    let neutral = Some(Reading::default());
+    let down = Some(Reading {
+        buttons: SOUTH,
         ..Default::default()
     });
     for pad in [2, 3] {
@@ -1144,8 +1142,8 @@ fn generated_transitions_reach_game_and_replay_across_dispatches() {
 #[test]
 fn pulse_in_the_offline_launcher() {
     use crate::launcher::Launcher;
-    use crate::local::gamepad_input::{GamepadButtons as PadKey, GamepadReading};
     use ax_core::cartridge::export::build;
+    use pads::{Reading, tests::*};
     crate::ax_compile_worker();
     let budgets = Budgets::new(32 << 20);
     let mut menu = Launcher::new(&budgets).unwrap();
@@ -1167,19 +1165,18 @@ fn pulse_in_the_offline_launcher() {
     menu.play(|menu, mut game, schema| {
         let mut s = Seats::<u8>::local(&schema, menu.slots(), 2).unwrap();
         s.focus(0, true, state(false, false)).unwrap();
-        s.pad_report(0, 1, Some(GamepadReading::default())).unwrap();
+        s.pad_report(0, 1, Some(Reading::default())).unwrap();
         for key in [KeyCode::KeyD, KeyCode::ArrowRight, KeyCode::Space] {
             s.device(1, 1, physical(key, Pressed)).unwrap();
         }
         s.device(2, 1, key(Released)).unwrap();
-        let mut pad = GamepadReading {
-            LeftThumbstickX: -1.,
-            RightThumbstickX: -1.,
-            Buttons: PadKey::B,
+        let mut pad = Reading {
+            sticks: [[-1., 0.], [-1., 0.]],
+            buttons: EAST,
             ..Default::default()
         };
         s.pad_report(3, 1, Some(pad)).unwrap();
-        pad.Buttons = PadKey::A;
+        pad.buttons = SOUTH;
         s.pad_report(at(1), 1, Some(pad)).unwrap();
         let mut history = local_history(&schema, 2, WINDOW).unwrap();
         game.dispatch(
@@ -1303,8 +1300,8 @@ fn a_two_player_mouse_binding_must_still_have_a_route_at_five() {
 
 #[test]
 fn fifth_player_shares_a_console_with_four_pads() {
-    use crate::local::gamepad_input::{GamepadButtons, GamepadReading};
     use ax_core::input::Action;
+    use pads::{Reading, tests::*};
     let schema = ActionSchema::new(&["hit", "tag"].map(|name| Action {
         name,
         kind: ActionKind::Button,
@@ -1322,15 +1319,14 @@ fn fifth_player_shares_a_console_with_four_pads() {
     s.command(0, KeyCode::F8, state(false, false)).unwrap();
     s.inside = true;
     for seat in 1..5 {
-        s.pad_report(0, seat, Some(GamepadReading::default()))
-            .unwrap();
+        s.pad_report(0, seat, Some(Reading::default())).unwrap();
     }
     for seat in 1..5 {
         s.pad_report(
             1,
             seat,
-            Some(GamepadReading {
-                Buttons: GamepadButtons::A,
+            Some(Reading {
+                buttons: SOUTH,
                 ..Default::default()
             }),
         )
@@ -1356,9 +1352,9 @@ fn fifth_player_shares_a_console_with_four_pads() {
 
 #[test]
 fn four_players_lose_and_regain_only_their_own_controls() {
-    use crate::local::gamepad_input::{GamepadButtons as PadKey, GamepadReading};
     use ActionKind::*;
     use ax_core::input::Action;
+    use pads::{Reading, tests::*};
     let schema = ActionSchema::new(
         &[
             ("drive", Vector),
@@ -1377,15 +1373,14 @@ fn four_players_lose_and_regain_only_their_own_controls() {
     s.focus(0, true, |_| unreachable!()).unwrap();
     s.command(0, KeyCode::F8, up).unwrap();
     s.inside = true;
-    let neutral = Some(GamepadReading::default());
+    let neutral = Some(Reading::default());
     for seat in 1..4 {
         s.pad_report(0, seat, neutral).unwrap();
     }
-    let fire = Some(GamepadReading {
-        Buttons: PadKey::A,
-        RightThumbstickY: 1.,
-        LeftTrigger: 1.,
-        ..Default::default()
+    let fire = Some(Reading {
+        buttons: SOUTH,
+        sticks: [[0.; 2], [0., 1.]],
+        triggers: [1., 0.],
     });
     s.device(1, 1, physical(KeyCode::KeyW, Pressed)).unwrap();
     s.device(2, 2, DeviceEvent::MouseMotion { delta: (23., -51.) })
@@ -1403,8 +1398,8 @@ fn four_players_lose_and_regain_only_their_own_controls() {
     s.pad_report(
         6,
         2,
-        Some(GamepadReading {
-            Buttons: PadKey::B,
+        Some(Reading {
+            buttons: EAST,
             ..Default::default()
         }),
     )
@@ -1412,8 +1407,8 @@ fn four_players_lose_and_regain_only_their_own_controls() {
     s.pad_report(
         7,
         3,
-        Some(GamepadReading {
-            LeftThumbstickX: -1.,
+        Some(Reading {
+            sticks: [[-1., 0.], [0.; 2]],
             ..Default::default()
         }),
     )

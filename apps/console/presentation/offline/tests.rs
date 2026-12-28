@@ -24,7 +24,7 @@ fn single_race(root: &Path) -> String {
 
 #[test]
 fn select_resets_only_after_a_result_and_only_when_unbound() {
-    use crate::local::gamepad_input::{GamepadButtons as Pad, GamepadReading};
+    use crate::local::pad_tests::VIEW;
     crate::ax_compile_worker();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -47,8 +47,8 @@ fn select_resets_only_after_a_result_and_only_when_unbound() {
             seats.hold_pickup();
             let at = |tick| Duration::from_nanos(crate::tick_deadline_ns(tick));
             let press = |seats: &mut Seats<u8>, tick: u32, down: bool| {
-                let reading = GamepadReading {
-                    Buttons: if down { Pad::View } else { Pad::default() },
+                let reading = crate::local::PadReading {
+                    buttons: if down { VIEW } else { 0 },
                     ..Default::default()
                 };
                 let ns = at(tick).as_nanos() as u64 + 1;

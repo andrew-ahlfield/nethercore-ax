@@ -371,8 +371,7 @@ impl Playing {
         if self.bindings.listening() {
             return Ok(false);
         }
-        let mut pads = self.pads.iter_mut().zip(0..);
-        match pads.find_map(|(pad, i)| pad.menu(i)) {
+        match crate::local::ButtonCapture::menus(&mut self.pads) {
             Some("Menu") if self.results.is_none() => self.bindings.guide = None,
             Some("Rematch") if self.results.is_none() => return Ok(false),
             Some("Menu") | None => return Ok(false),
