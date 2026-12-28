@@ -437,6 +437,10 @@ fn stalled_menu_keeps_an_earlier_handoff_when_new_layout_removes_f2() {
         .edit(&s.layout, Target { seat: 1, action: 0 }, 0, None)
         .unwrap();
     s.resume_with(at(4), &profile, state(false, false)).unwrap();
+    // The last mouse binding went away. A continuing capture request
+    // must not grab a cursor that has no route into play.
+    assert!(!s.layout.mouse_enabled());
+    assert!(!s.enabled[1]);
     let labels = s.labels(&[1, 2]);
     assert_eq!(pair(&mut s, 1), ['I', 'I']);
     assert_eq!(labels.label(1, "move", 0), Some("Space"));
@@ -530,6 +534,75 @@ fn controls_leave_a_sealed_row_alone_and_wait_for_neutral_on_resume() {
 }
 
 #[test]
+fn game_menu_buttons_stay_independent_of_console_pause() {
+    use windows::Gaming::Input::{GamepadButtons as Key, GamepadReading};
+    crate::ax_compile_worker();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("ax.toml"),
+        concat!(
+            "entry='main.luau'\nactions=[['menu','button'],['map','button']]\n",
+            "[controls]\nmenu={key='F6',pad='Menu'}\nmap={pad='View'}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("main.luau"),
+        "return {init=function() end,update=function() end,draw=function() end}",
+    )
+    .unwrap();
+    let cart = ax_core::cartridge::export::build(dir.path()).unwrap();
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    slot.read_rom(cart.bytes(), None).unwrap();
+    let schema = slot.installed().unwrap().actions().unwrap().unwrap();
+    let mut s = Seats::<u8>::local(&schema, 2, 6).unwrap();
+    s.focus(0, true, state(false, false)).unwrap();
+    assert!(s.title().contains("Ctrl+F6: Pause"));
+    assert!(!s.peer_title(&[1, 2], false).contains("Pause"));
+    assert!(!s.layout.system_shortcut(KeyCode::F6, |_| false));
+    assert!(
+        s.layout
+            .system_shortcut(KeyCode::F6, |vk| vk == VK_LCONTROL)
+    );
+    let pad = |buttons| {
+        Some(GamepadReading {
+            Buttons: buttons,
+            ..Default::default()
+        })
+    };
+    s.pad_report(0, 1, Some(GamepadReading::default())).unwrap();
+    s.pad_report(1, 1, pad(Key::Menu)).unwrap();
+    s.device(1, 3, physical(KeyCode::F6, Pressed)).unwrap();
+    let first = s.row(0).unwrap();
+    assert_eq!((first[0].buttons.pressed, first[1].buttons.pressed), (1, 1));
+
+    // A paused interval has no input ticks. Both held buttons must
+    // return to neutral before either can open an in-game menu again.
+    s.open_menu(at(1)).unwrap();
+    for action in [Released, Pressed, Pressed, Released, Pressed] {
+        s.device(at(1), 3, physical(KeyCode::F6, action)).unwrap();
+    }
+    s.resume_with(at(1), &Profile::default(), |l| l.snapshot(false, |_| true))
+        .unwrap();
+    s.pad_report(at(1), 1, pad(Key::Menu | Key::View)).unwrap();
+    assert!(
+        s.row(1)
+            .unwrap()
+            .iter()
+            .all(|r| r.buttons.held == 0 && r.buttons.pressed == 0)
+    );
+    s.device(at(2), 3, physical(KeyCode::F6, Released)).unwrap();
+    s.pad_report(at(2), 1, Some(GamepadReading::default()))
+        .unwrap();
+    s.row(2).unwrap();
+    s.pad_report(at(3), 1, pad(Key::View)).unwrap();
+    s.device(at(3), 3, physical(KeyCode::F6, Pressed)).unwrap();
+    let next = s.row(3).unwrap();
+    assert_eq!((next[0].buttons.pressed, next[1].buttons.pressed), (1, 2));
+}
+
+#[test]
 fn monitor_shortcuts_leave_saved_game_buttons_alone() {
     let mut seats = focused();
     let schema = &seats.layout.schema;
@@ -544,12 +617,12 @@ fn monitor_shortcuts_leave_saved_game_buttons_alone() {
     }
     assert!(profile.valid(schema));
     assert!(layout.keyboard(KeyCode::KeyI).is_some());
-    assert!(seats.monitor_key(KeyCode::F3, |_| false));
+    assert!(seats.layout.system_shortcut(KeyCode::F3, |_| false));
     seats.layout = layout;
     for key in [KeyCode::F3, KeyCode::F4] {
-        assert!(!seats.monitor_key(key, |_| false));
-        assert!(seats.monitor_key(key, |vk| vk == VK_LCONTROL));
-        assert!(!seats.monitor_key(key, |vk| vk == VK_RMENU));
+        assert!(!seats.layout.system_shortcut(key, |_| false));
+        assert!(seats.layout.system_shortcut(key, |vk| vk == VK_LCONTROL));
+        assert!(!seats.layout.system_shortcut(key, |vk| vk == VK_RMENU));
     }
 }
 
@@ -833,6 +906,9 @@ fn join_before_arrival_cannot_authorize_a_held_replacement() {
     s.device(at(3), 3, DeviceEvent::Added).unwrap();
     s.device(at(3), 3, mouse(Pressed)).unwrap();
     s.command(at(4), KeyCode::F8, state(true, true)).unwrap();
+    // An intervening release from a touchpad can't arm this mouse.
+    s.device(at(4), 9, mouse(Released)).unwrap();
+    s.device(at(4), 3, mouse(Pressed)).unwrap();
     s.device(at(5), 3, mouse(Released)).unwrap();
     s.device(at(6), 3, mouse(Pressed)).unwrap();
     assert_eq!(
@@ -847,6 +923,52 @@ fn join_before_arrival_cannot_authorize_a_held_replacement() {
             ['H', 'P']
         ]
     );
+}
+
+#[test]
+fn touchpad_activity_does_not_authorize_a_returning_mouse() {
+    let mut s = armed(false);
+    s.pointer.request(ax_core::game::MouseMode::Captured);
+    s.device(1, 1, key(Pressed)).unwrap();
+    s.device(2, 2, mouse(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 0), ['P', 'P']);
+    s.device(at(1), 2, DeviceEvent::Removed).unwrap();
+    assert_eq!(pair(&mut s, 1), ['H', 'R']);
+    s.command(at(2), KeyCode::F8, state(true, false)).unwrap();
+    s.device(at(2), 9, mouse(Pressed)).unwrap();
+    s.device(at(2), 9, mouse(Released)).unwrap();
+    assert_eq!(pair(&mut s, 2), ['H', 'T']);
+    s.device(at(3), 3, DeviceEvent::Added).unwrap();
+    s.device(at(3), 3, mouse(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 3), ['H', 'I']);
+    s.command(at(4), KeyCode::F8, state(true, true)).unwrap();
+    // The touchpad still works. Its release cannot rearm the mouse.
+    s.device(at(4), 9, mouse(Pressed)).unwrap();
+    s.device(at(4), 9, mouse(Released)).unwrap();
+    assert_eq!(pair(&mut s, 4), ['H', 'T']);
+    s.device(at(5), 3, mouse(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 5), ['H', 'I']);
+    s.device(at(6), 3, mouse(Released)).unwrap();
+    s.device(at(6), 3, mouse(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 6), ['H', 'P']);
+}
+
+#[test]
+fn joining_a_held_mouse_does_not_extend_a_touchpad_press() {
+    let mut s = armed(false);
+    s.device(1, 9, mouse(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 0), ['I', 'P']);
+    s.device(at(1), 3, DeviceEvent::Added).unwrap();
+    s.device(at(1), 3, mouse(Pressed)).unwrap();
+    s.command(at(1), KeyCode::F8, state(false, true)).unwrap();
+    s.device(at(1), 3, mouse(Pressed)).unwrap();
+    s.device(at(1), 9, mouse(Released)).unwrap();
+    assert_eq!(pair(&mut s, 1), ['I', 'R']);
+    s.device(at(2), 9, mouse(Pressed)).unwrap();
+    s.device(at(2), 3, mouse(Released)).unwrap();
+    assert_eq!(pair(&mut s, 2), ['I', 'P']);
+    s.device(at(3), 9, mouse(Released)).unwrap();
+    assert_eq!(pair(&mut s, 3), ['I', 'R']);
 }
 
 #[test]
@@ -998,7 +1120,7 @@ fn generated_transitions_reach_game_and_replay_across_dispatches() {
         s.command(0, KeyCode::F8, up).unwrap();
         s.device(0, 9, mouse(Pressed)).unwrap(); // outside the client area
         s.window(
-            0,
+            Some(0),
             &WindowEvent::CursorEntered {
                 device_id: DeviceId::dummy(),
             },
@@ -1012,6 +1134,11 @@ fn generated_transitions_reach_game_and_replay_across_dispatches() {
                 0 => {
                     send(&mut s, 1, key(Pressed));
                     send(&mut s, 1, key(Pressed));
+                    if batch == 3 {
+                        // A touchpad can send the first up before the
+                        // other mouse moves the second player.
+                        send(&mut s, 3, mouse(Released));
+                    }
                     send(&mut s, 2, mouse(Pressed));
                     send(&mut s, 3, mouse(Released));
                     send(&mut s, 3, DeviceEvent::Removed);
@@ -1183,10 +1310,166 @@ fn pulse_in_the_offline_launcher() {
 }
 
 #[test]
-fn resuming_capture_consumes_the_click_and_discards_unfocused_aim() {
+fn captured_aim_and_fire_survive_another_pointer_at_launch() {
     use ax_core::{game::MouseMode, input::Action};
-    use winit::event::{DeviceId, MouseButton};
+    use windows::Gaming::Input::{GamepadButtons, GamepadReading};
     let schema = ActionSchema::new(&[
+        Action {
+            name: "fire",
+            kind: ActionKind::Button,
+        },
+        Action {
+            name: "aim",
+            kind: ActionKind::Delta,
+        },
+    ])
+    .unwrap();
+    let click = |state| DeviceEvent::Button { button: 0, state };
+    let motion = |x| DeviceEvent::MouseMotion { delta: (x, -4.) };
+    let neutral = Some(GamepadReading::default());
+    let pad = Some(GamepadReading {
+        Buttons: GamepadButtons::A,
+        ..Default::default()
+    });
+    for first in [click(Released), motion(2.)] {
+        let mut s = Seats::<u8>::local(&schema, 1, 0).unwrap();
+        s.inside = true;
+        s.focus(0, true, state(false, false)).unwrap();
+        s.pointer.request(MouseMode::Captured);
+        s.pad_report(0, 0, neutral).unwrap();
+        s.device(1, 1, first).unwrap();
+        s.row(0).unwrap();
+        s.device(at(1), 2, motion(45.)).unwrap();
+        s.device(at(1), 2, click(Pressed)).unwrap();
+        let row = s.row(1).unwrap()[0];
+        assert_eq!((row.deltas[0], row.buttons.pressed), ([45, 4], 1));
+        // A different pointer cannot release the held shot. Its motion
+        // still belongs to this desktop, even with a pad on the seat.
+        s.device(at(2), 1, click(Released)).unwrap();
+        s.device(at(2), 1, motion(-16.)).unwrap();
+        let row = s.row(2).unwrap()[0];
+        assert_eq!((row.deltas[0], row.buttons.held), ([-16, 4], 1));
+        s.pad_report(at(3), 0, pad).unwrap();
+        s.device(at(3), 2, click(Released)).unwrap();
+        let row = s.row(3).unwrap()[0];
+        assert_eq!((row.buttons.held, row.buttons.released), (1, 0));
+        s.pad_report(at(4), 0, neutral).unwrap();
+        assert_eq!(s.row(4).unwrap()[0].buttons.released, 1);
+
+        // Overlapping clicks from both sources are one press. A stall
+        // samples the same row again without draining the next tick.
+        s.device(at(5), 2, click(Pressed)).unwrap();
+        s.device(at(5), 1, click(Pressed)).unwrap();
+        s.device(at(5), 1, click(Pressed)).unwrap();
+        let shot = s.row(5).unwrap()[0];
+        assert_eq!(shot.buttons.pressed, 1);
+        s.device(at(6), 2, click(Released)).unwrap();
+        s.device(at(6), 2, motion(5.)).unwrap();
+        assert_eq!(s.row(5).unwrap()[0], shot);
+        let held = s.row(6).unwrap()[0];
+        assert_eq!(
+            (held.buttons.held, held.buttons.released, held.deltas[0]),
+            (1, 0, [5, 4])
+        );
+        s.device(at(7), 1, click(Released)).unwrap();
+        assert_eq!(s.row(7).unwrap()[0].buttons.released, 1);
+    }
+}
+
+#[test]
+fn disconnect_one_pointer_keeps_another_pointer_playable() {
+    use ax_core::input::Action;
+    for (gone, live) in [(2, 3), (3, 2)] {
+        let mut s = armed(false);
+        s.device(1, 2, mouse(Pressed)).unwrap();
+        s.device(2, 3, mouse(Pressed)).unwrap();
+        assert_eq!(pair(&mut s, 0), ['I', 'P']);
+        s.device(at(1), gone, DeviceEvent::Removed).unwrap();
+        assert_eq!(pair(&mut s, 1), ['I', 'H']);
+        s.device(at(2), live, mouse(Released)).unwrap();
+        assert_eq!(pair(&mut s, 2), ['I', 'R']);
+        s.device(at(3), live, mouse(Pressed)).unwrap();
+        assert_eq!(pair(&mut s, 3), ['I', 'P']);
+
+        let schema = ActionSchema::new(&[
+            Action {
+                name: "fire",
+                kind: ActionKind::Button,
+            },
+            Action {
+                name: "look",
+                kind: ActionKind::Delta,
+            },
+        ])
+        .unwrap();
+        let mut s = Seats::<u8>::local(&schema, 1, 0).unwrap();
+        s.inside = true;
+        s.focus(0, true, state(false, false)).unwrap();
+        s.pointer.request(ax_core::game::MouseMode::Captured);
+        let click = DeviceEvent::Button {
+            button: 0,
+            state: Pressed,
+        };
+        s.relative(1, live, [75, -10], [0; 2]).unwrap();
+        s.device(2, gone, click.clone()).unwrap();
+        assert_eq!(s.row(0).unwrap()[0].buttons.pressed, 1);
+        s.relative(at(1), 2, [7, -2], [0; 2]).unwrap();
+        s.relative(at(1), 3, [12, 6], [0; 2]).unwrap();
+        s.device(at(1), gone, DeviceEvent::Removed).unwrap();
+        assert!(s.pointer.accepts(true));
+        let sample = s.row(1).unwrap()[0];
+        assert_eq!(sample.buttons.released, 1);
+        assert_eq!(sample.deltas[0], if live == 2 { [7, -2] } else { [12, 6] });
+        s.device(at(2), live, click).unwrap();
+        assert_eq!(s.row(2).unwrap()[0].buttons.pressed, 1);
+        s.relative(at(3), live, [-2, 3], [0; 2]).unwrap();
+        s.device(at(4), live, DeviceEvent::Removed).unwrap();
+        assert_eq!(s.row(3).unwrap()[0].deltas[0], [-2, 3]);
+        assert_eq!(s.row(4).unwrap()[0].buttons.released, 1);
+        assert!(s.motion_sources.is_empty());
+    }
+}
+
+#[test]
+fn pointer_disconnect_preserves_pad_and_requires_neutral_rejoin() {
+    use windows::Gaming::Input::{GamepadButtons, GamepadReading};
+    let mut s = armed(false);
+    s.pointer.request(ax_core::game::MouseMode::Captured);
+    s.pad_report(0, 1, Some(GamepadReading::default())).unwrap();
+    s.device(0, 1, key(Pressed)).unwrap();
+    s.device(0, 2, mouse(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 0), ['P', 'P']);
+    s.device(at(1), 8, DeviceEvent::Added).unwrap();
+    s.device(at(1), 8, DeviceEvent::Removed).unwrap();
+    s.pad_report(
+        at(1),
+        1,
+        Some(GamepadReading {
+            Buttons: GamepadButtons::A,
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    assert_eq!(pair(&mut s, 1), ['H', 'H']);
+    s.device(at(2), 2, DeviceEvent::Removed).unwrap();
+    assert_eq!(pair(&mut s, 2), ['H', 'H']);
+    assert!(!s.pointer.accepts(true));
+    s.device(at(3), 3, DeviceEvent::Added).unwrap();
+    s.device(at(3), 3, mouse(Pressed)).unwrap();
+    s.pad_report(at(3), 1, Some(GamepadReading::default()))
+        .unwrap();
+    assert_eq!(pair(&mut s, 3), ['H', 'R']);
+    s.command(at(4), KeyCode::F8, state(true, true)).unwrap();
+    s.device(at(4), 3, mouse(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 4), ['H', 'I']);
+    s.device(at(5), 3, mouse(Released)).unwrap();
+    s.device(at(5), 3, mouse(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 5), ['H', 'P']);
+}
+
+fn fire_and_look() -> ActionSchema {
+    use ax_core::input::Action;
+    ActionSchema::new(&[
         Action {
             name: "fire",
             kind: ActionKind::Button,
@@ -1196,7 +1479,57 @@ fn resuming_capture_consumes_the_click_and_discards_unfocused_aim() {
             kind: ActionKind::Delta,
         },
     ])
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn paused_cursor_crossings_route_the_first_free_click_and_motion() {
+    let schema = fire_and_look();
+    let boundary = |inside| {
+        let device_id = DeviceId::dummy();
+        if inside {
+            WindowEvent::CursorEntered { device_id }
+        } else {
+            WindowEvent::CursorLeft { device_id }
+        }
+    };
+    let observed = [false, true].map(|launcher| {
+        [true, false].map(|inside| {
+            let mut s = Seats::<u8>::local(&schema, 1, 0).unwrap();
+            let up = state(false, false);
+            s.focus(0, true, up).unwrap();
+            s.window(Some(0), &boundary(!inside), false).unwrap();
+            s.row(0).unwrap();
+            s.open_menu(at(1)).unwrap();
+            let pending = s.pending.len();
+            s.window(None, &boundary(inside), !launcher).unwrap();
+            s.window(None, &WindowEvent::Focused(true), !launcher)
+                .unwrap();
+            let click = |state| DeviceEvent::Button { button: 0, state };
+            let motion = |delta| DeviceEvent::MouseMotion { delta };
+            for event in [click(Pressed), motion((90., 40.)), click(Released)] {
+                s.device(at(1), 2, event).unwrap();
+            }
+            assert!(!s.focused && s.pending.len() == pending);
+            if launcher {
+                s.resume_with(at(1), &Profile::default(), up).unwrap();
+            } else {
+                s.focus(at(1), true, up).unwrap();
+            }
+            s.device(at(1), 2, click(Pressed)).unwrap();
+            s.device(at(1), 2, motion((7., -3.))).unwrap();
+            let row = s.row(1).unwrap()[0];
+            (row.buttons.pressed, row.deltas[0])
+        })
+    });
+    assert_eq!(observed, [[(1, [7, 3]), (0, [0, 0])]; 2]);
+}
+
+#[test]
+fn resuming_capture_consumes_the_click_and_discards_unfocused_aim() {
+    use ax_core::game::MouseMode;
+    use winit::event::{DeviceId, MouseButton};
+    let schema = fire_and_look();
     let mut s = Seats::<u8>::local(&schema, 1, 0).unwrap();
     let up = state(false, false);
     let button = |state| DeviceEvent::Button { button: 0, state };
@@ -1217,9 +1550,9 @@ fn resuming_capture_consumes_the_click_and_discards_unfocused_aim() {
     s.pointer.request(MouseMode::Captured);
     assert!(!s.pointer.accepts(true));
     s.device(5, 2, button(Pressed)).unwrap();
-    s.window(6, &click(Pressed), false).unwrap();
+    s.window(Some(6), &click(Pressed), false).unwrap();
     s.relative(7, 2, [10, 30], [0; 2]).unwrap();
-    s.window(8, &click(Released), false).unwrap();
+    s.window(Some(8), &click(Released), false).unwrap();
     s.device(9, 2, button(Released)).unwrap();
     assert_eq!(s.row(0).unwrap(), &[Sample::default()]);
 
@@ -1241,10 +1574,8 @@ fn resuming_capture_consumes_the_click_and_discards_unfocused_aim() {
     s.device(at(3), 2, button(Pressed)).unwrap();
     assert_eq!(s.row(3).unwrap()[0].buttons.pressed, 1);
     s.relative(at(4), 2, [40, 90], [0; 2]).unwrap();
-    s.suspend_mouse(at(4), |layout| {
-        layout.snapshot(false, |vk| vk == VK_LBUTTON)
-    })
-    .unwrap();
+    let held = |layout: &Layout| layout.snapshot(false, |vk| vk == VK_LBUTTON);
+    s.suspend_mouse(at(4), held).unwrap();
     for mode in [MouseMode::Confined, MouseMode::Captured] {
         s.pointer.request(mode);
         assert!(!s.pointer.accepts(true));
@@ -1254,13 +1585,27 @@ fn resuming_capture_consumes_the_click_and_discards_unfocused_aim() {
     assert_eq!(row.buttons.released, 1);
     assert_eq!(row.deltas[0], [0, 0]);
     s.device(at(5), 2, button(Released)).unwrap();
-    s.window(at(5), &click(Pressed), false).unwrap();
+    s.window(Some(at(5)), &click(Pressed), false).unwrap();
     s.device(at(5), 2, button(Pressed)).unwrap();
     s.device(at(5), 2, button(Released)).unwrap();
-    s.window(at(5), &click(Released), false).unwrap();
+    s.window(Some(at(5)), &click(Released), false).unwrap();
     assert_eq!(s.row(5).unwrap(), &[Sample::default()]);
     s.device(at(6), 2, button(Pressed)).unwrap();
     assert_eq!(s.row(6).unwrap()[0].buttons.pressed, 1);
+
+    // Resuming with a held button neither reclaims capture nor fires it.
+    s.open_menu(at(7)).unwrap();
+    s.window(None, &click(Pressed), true).unwrap();
+    s.window(None, &click(Released), true).unwrap();
+    s.focus(at(7), true, held).unwrap();
+    assert!(!s.pointer.accepts(s.inside));
+    assert_eq!(s.row(7).unwrap()[0].buttons.released, 1);
+    s.command(at(8), KeyCode::F8, held).unwrap();
+    s.device(at(8), 2, button(Pressed)).unwrap();
+    assert_eq!(s.row(8).unwrap(), &[Sample::default()]);
+    s.device(at(9), 2, button(Released)).unwrap();
+    s.device(at(9), 2, button(Pressed)).unwrap();
+    assert_eq!(s.row(9).unwrap()[0].buttons.pressed, 1);
 }
 
 #[test]

@@ -811,7 +811,7 @@ pub(super) struct Scene<'a> {
     capture: Option<capture::Request>,
     report: Value,
     submissions: u64,
-    retry_resize: Option<[u32; 2]>,
+    resize_deferred: bool,
     #[cfg(test)]
     capture_work: [usize; 2], // readback layouts, completion channels
     origin: Instant,
@@ -1163,7 +1163,7 @@ impl<'a> Scene<'a> {
             format,
             report,
             submissions: 0,
-            retry_resize: None,
+            resize_deferred: false,
             #[cfg(test)]
             capture_work: [0; 2],
             origin: Instant::now(),
@@ -1602,11 +1602,15 @@ impl<'a> Scene<'a> {
                 .map_err(|e| e.at(frame.tick))
             {
                 Ok(()) => {
-                    if self.submissions != before {
-                        self.retry_resize = None;
+                    if self.submissions == before {
+                        return Ok(());
+                    }
+                    self.resize_deferred = false;
+                    #[cfg(windows)]
+                    if let Some(monitor) = &mut self.monitor {
+                        monitor.resolution_fallback = fallback;
                     }
                     if self.reports_frames()
-                        && self.submissions != before
                         && let Some(reason) = fallback
                     {
                         let last = &mut self.report["last_frame"];
@@ -1634,11 +1638,11 @@ impl<'a> Scene<'a> {
                         divisor *= 2;
                         continue;
                     }
-                    // Keep the last picture for one redraw while the surface
-                    // changes. A refused scene must not freeze play silently.
+                    // One redraw per submitted picture. A continuing drag
+                    // can change size before every redraw.
                     if let Some((window, surface)) = native.as_ref()
                         && before != 0
-                        && self.retry_resize != Some(display)
+                        && !self.resize_deferred
                         && (surface.reconfigure
                             || surface
                                 .output
@@ -1649,7 +1653,7 @@ impl<'a> Scene<'a> {
                             "frame_memory" | "bitmap_staging" | "target_memory"
                         )
                     {
-                        self.retry_resize = Some(display);
+                        self.resize_deferred = true;
                         window.request_redraw();
                         if self.reports_frames() {
                             self.report["refused_resize"] = json!(display);
@@ -2645,6 +2649,8 @@ struct Host<'a> {
     frames: &'a mut [Recording],
     #[cfg(windows)]
     local: Option<(Instant, super::local::Seats)>,
+    #[cfg(windows)]
+    pause: offline::Pause,
     proof: Proof<'a>,
     active: Option<(Arc<Window>, Native<'a>, Scene<'a>)>,
     failure: Option<Failure>,
@@ -2668,6 +2674,8 @@ impl<'a> Host<'a> {
             proof,
             #[cfg(windows)]
             local: None,
+            #[cfg(windows)]
+            pause: offline::Pause::default(),
             #[cfg(windows)]
             offline: None,
             #[cfg(windows)]
@@ -2928,69 +2936,109 @@ impl<'a> Host<'a> {
         Ok(())
     }
 
+    #[cfg(windows)]
+    fn system_event(&mut self, event: &WindowEvent) -> Result<bool> {
+        use winit::keyboard::{KeyCode, PhysicalKey};
+        let (Some((window, _, scene)), Some((origin, seats))) = (&mut self.active, &mut self.local)
+        else {
+            return Ok(false);
+        };
+        let key = match event {
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if window.has_focus() && event.state.is_pressed() && !event.repeat => {
+                Some(event.physical_key)
+            }
+            _ => None,
+        };
+        let toggle = self.peer.is_none()
+            && matches!(key, Some(PhysicalKey::Code(code @ (KeyCode::F6 | KeyCode::Pause))) if seats.system_shortcut(code));
+
+        // Live DevKit tests have a bounded event pump and no launcher VM.
+        let Some(menu) = &mut scene.menu else {
+            let paused = self.pause.active();
+            if !(toggle || paused && key == Some(PhysicalKey::Code(KeyCode::Escape))) {
+                return Ok(false);
+            }
+            let wall = Instant::now();
+            let now = self
+                .pause
+                .input_time(wall)
+                .duration_since(*origin)
+                .as_nanos() as u64;
+            if paused {
+                seats.resume(now, None)?;
+                scene.prompt = None;
+            } else {
+                seats.open_menu(now)?;
+                scene.prompt = Some(Prompt {
+                    text: "Paused    Esc to resume",
+                    players: vec![],
+                    footer: [50, 188, 300, 24],
+                });
+            }
+            self.pause.set(!paused, origin, wall, self.sound.as_ref());
+            window.request_redraw();
+            return Ok(true);
+        };
+
+        let open = !menu.active()
+            && (toggle
+                || key == Some(PhysicalKey::Code(KeyCode::F1))
+                    && seats.system_shortcut(KeyCode::F1));
+        if scene.prompt.is_some() || !(open || menu.active()) {
+            return Ok(false);
+        }
+        let wall = Instant::now();
+        let now = self
+            .pause
+            .input_time(wall)
+            .duration_since(*origin)
+            .as_nanos() as u64;
+        if open {
+            seats.open_menu(now)?;
+            menu.open(seats, self.peer.as_ref().map(|p| p.slots), scene.art)?;
+        }
+        if menu.event(
+            event,
+            window.has_focus(),
+            window.inner_size().into(),
+            scene.art,
+        )? || open
+        {
+            self.pause
+                .set(menu.paused(), origin, wall, self.sound.as_ref());
+            scene.menu_rows = None;
+            if menu.active() {
+                scene.menu_rows = Some(menu.paint(self.budgets, scene.art)?);
+            } else if seats.resume(now, Some(menu.profile()))? {
+                if let Some(peer) = &mut self.peer {
+                    (peer.step)(super::direct::PeerFrame::Labels(seats.labels(peer.slots)))?;
+                } else if let Some(offline) = &mut self.offline {
+                    let slots: Vec<_> = offline.locals.iter().flatten().copied().collect();
+                    offline.game.set_binding_labels(seats.labels(&slots));
+                }
+            }
+            window.request_redraw();
+        }
+        Ok(matches!(
+            event,
+            WindowEvent::KeyboardInput { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::Focused(_)
+        ))
+    }
+
     fn event(&mut self, events: &ActiveEventLoop, event: WindowEvent) -> Result<()> {
+        #[cfg(windows)]
+        if !self.proof.check && self.system_event(&event)? {
+            return Ok(());
+        }
         let Some((window, native, scene)) = &mut self.active else {
             return Ok(());
         };
-        #[cfg(windows)]
-        if scene.prompt.is_none()
-            && let Some(menu) = &mut scene.menu
-            && let Some((origin, seats)) = &mut self.local
-        {
-            let active = menu.active();
-            use winit::keyboard::KeyCode;
-            let open = match &event {
-                WindowEvent::KeyboardInput {
-                    event,
-                    is_synthetic: false,
-                    ..
-                } if !active && window.has_focus() => {
-                    event.physical_key == KeyCode::F1
-                        && event.state.is_pressed()
-                        && !event.repeat
-                        && seats.system_shortcut(KeyCode::F1)
-                }
-                _ => false,
-            };
-            if active || open {
-                let now = origin.elapsed().as_nanos() as u64;
-                if open {
-                    seats.open_menu(now)?;
-                    menu.open(seats, self.peer.as_ref().map(|p| p.slots), scene.art)?;
-                }
-                if open
-                    || menu.event(
-                        &event,
-                        window.has_focus(),
-                        window.inner_size().into(),
-                        scene.art,
-                    )?
-                {
-                    scene.menu_rows = None;
-                    if menu.active() {
-                        scene.menu_rows = Some(menu.paint(self.budgets, scene.art)?);
-                    } else if seats.resume(now, menu.profile())? {
-                        if let Some(peer) = &mut self.peer {
-                            (peer.step)(super::direct::PeerFrame::Labels(
-                                seats.labels(peer.slots),
-                            ))?;
-                        } else if let Some(offline) = &mut self.offline {
-                            let slots: Vec<_> = offline.locals.iter().flatten().copied().collect();
-                            offline.game.set_binding_labels(seats.labels(&slots));
-                        }
-                    }
-                    window.request_redraw();
-                }
-                if matches!(
-                    event,
-                    WindowEvent::KeyboardInput { .. }
-                        | WindowEvent::MouseInput { .. }
-                        | WindowEvent::Focused(_)
-                ) {
-                    return Ok(());
-                }
-            }
-        }
         if !self.proof.check
             && let WindowEvent::KeyboardInput {
                 event,
@@ -3067,7 +3115,7 @@ impl<'a> Host<'a> {
             && let Some((origin, seats)) = &mut self.local
         {
             seats.window(
-                origin.elapsed().as_nanos() as u64,
+                (!self.pause.active()).then(|| origin.elapsed().as_nanos() as u64),
                 &event,
                 scene.prompt.is_some(),
             )?;
@@ -3197,7 +3245,12 @@ impl ApplicationHandler for Host<'_> {
                 .peer
                 .as_ref()
                 .is_none_or(|peer| peer.samples.is_empty())
-            && let Err(e) = seats.device(origin.elapsed().as_nanos() as u64, id, event)
+            // Hotplug still arrives while System owns input. Its timestamp
+            // must never jump past the first event after resume.
+            && let Err(e) = seats.device(
+                self.pause.input_time(Instant::now())
+                    .duration_since(*origin).as_nanos() as u64,
+                id, event)
         {
             self.failure = Some(e);
             events.exit();
@@ -3254,6 +3307,10 @@ impl ApplicationHandler for Host<'_> {
             && let Some((origin, seats)) = &mut self.local
             && let Some((window, _, scene)) = &self.active
         {
+            if self.pause.active() {
+                events.set_control_flow(ControlFlow::Wait);
+                return;
+            }
             let begin = Instant::now();
             let tick = offline.game.frame();
             let before = offline.game.work();
@@ -3456,7 +3513,15 @@ impl Desktop<'_> {
         self.host.frames[0].used_standard
     }
 
-    pub fn pump(&mut self, game: &mut super::Game, slots: &[Option<u8>]) -> Result<Duration> {
+    pub fn paused_for(&self) -> Duration {
+        self.host.pause.duration(Instant::now())
+    }
+
+    pub fn pump(
+        &mut self,
+        game: &mut super::Game,
+        slots: &[Option<u8>],
+    ) -> Result<Option<Duration>> {
         let host = &mut self.host;
         let (origin, seats) = host.local.as_mut().unwrap();
         if let Some((window, _, scene)) = &host.active {
@@ -3480,17 +3545,25 @@ impl Desktop<'_> {
                 window.set_title(&seats.title());
             }
         }
-        let wait = super::tick_wait(game.frame(), origin.elapsed());
+        // While stopped keep servicing the window and the parent's pipe.
+        let wait = if host.pause.active() {
+            Duration::from_millis(50)
+        } else {
+            super::tick_wait(game.frame(), origin.elapsed())
+        };
         self.poll(wait)?;
+        if self.host.pause.active() {
+            return Ok(None);
+        }
         if self.host.active.is_none() {
-            return Ok(Duration::ZERO);
+            return Ok(Some(Duration::ZERO));
         }
         let (origin, seats) = self.host.local.as_mut().unwrap();
         let elapsed = origin.elapsed();
         if super::tick_wait(game.frame(), elapsed).is_zero() {
             seats.poll_pads(elapsed.as_nanos() as u64)?;
         }
-        Ok(elapsed)
+        Ok(Some(elapsed))
     }
 
     pub fn finish(mut self) -> Result<(Value, super::local::Seats)> {
@@ -3808,21 +3881,43 @@ fn surface_admission() {
                 assert_eq!(b.remaining(Pool::Temporary), available);
             }
 
-            // Leave the surface pending this time. The first refusal keeps
-            // the picture, but the retry must report persistent pressure.
-            host.event(events, WindowEvent::Resized(size)).unwrap();
-            let (_, native, scene) = host.active.as_ref().unwrap();
-            let counts = (native.acquisitions, scene.submissions);
-            let _pressure = b
-                .reserve(PlannedGraphics, b.remaining(PlannedGraphics) - DRAWS + 1)
-                .unwrap();
-            host.event(events, WindowEvent::RedrawRequested).unwrap();
-            let err = host
-                .event(events, WindowEvent::RedrawRequested)
-                .unwrap_err();
-            assert_eq!((err.exit, err.reason), (6, "frame_memory"));
-            let (_, native, scene) = host.active.as_ref().unwrap();
-            assert_eq!((native.acquisitions, scene.submissions), counts);
+            // Keep one picture through a refusal, even if every redraw
+            // requests a new size. Only a submission restores the retry.
+            let drag = [CHECK_SIZES[0], [704, 288], CHECK_SIZES[0]];
+            for (monitored, attempts) in [(false, drag), (true, drag), (true, [CHECK_SIZES[1]; 3])]
+            {
+                let (_, native, scene) = host.active.as_mut().unwrap();
+                scene.monitor = monitored.then(monitor::Monitor::default);
+                let counts = (native.acquisitions, scene.submissions);
+                let pressure = b
+                    .reserve(PlannedGraphics, b.remaining(PlannedGraphics) - DRAWS + 1)
+                    .unwrap();
+                for (i, changed) in attempts.into_iter().enumerate() {
+                    let next = PhysicalSize::<u32>::from(changed);
+                    let _ = window.request_inner_size(next);
+                    assert_eq!(window.inner_size(), next);
+                    host.event(events, WindowEvent::Resized(next)).unwrap();
+                    let result = host.event(events, WindowEvent::RedrawRequested);
+                    if i == 0 {
+                        result.unwrap();
+                    } else {
+                        let err = result.unwrap_err();
+                        assert_eq!((err.exit, err.reason), (6, "frame_memory"));
+                        assert_eq!(err.failed_tick, Some(host.frames[0].tick));
+                    }
+                    assert_eq!(configured(host), Some(CHECK_SIZES[1]));
+                    let (_, native, scene) = host.active.as_ref().unwrap();
+                    assert_eq!((native.acquisitions, scene.submissions), counts);
+                }
+                drop(pressure);
+                let _ = window.request_inner_size(size);
+                host.event(events, WindowEvent::Resized(size)).unwrap();
+                host.event(events, WindowEvent::RedrawRequested).unwrap();
+                let (_, native, scene) = host.active.as_mut().unwrap();
+                assert_eq!(native.acquisitions, counts.0 + 1);
+                assert_eq!(scene.submissions, counts.1 + 1);
+                scene.retire().unwrap();
+            }
             self.1 = true;
         }
     }

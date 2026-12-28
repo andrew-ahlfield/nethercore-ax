@@ -102,7 +102,10 @@ pub struct Seats<Id = DeviceId> {
     inside: bool,
     pointer: pointer::Pointer,
     enabled: [bool; 2],
-    owners: [Option<Id>; 2],
+    keyboard: Option<Id>,
+    mice: pointer::Sources<Id>,
+    // One raw ID per pending Relative only. Never expose IDs to a game or replay.
+    motion_sources: VecDeque<Id>,
     modifiers: [bool; SHORTCUTS.len()],
     pending: Vec<TimedDigitalEvent>,
     transfers: VecDeque<u64>,
@@ -115,7 +118,7 @@ pub struct Seats<Id = DeviceId> {
     input_floor_ns: u64,
 }
 
-fn down(vk: u16) -> bool {
+pub(crate) fn down(vk: u16) -> bool {
     // SAFETY: integer virtual keys only. Read on the window thread during
     // dispatch: asynchronous state can already include later queued edges.
     unsafe { GetKeyState(i32::from(vk)) < 0 }
@@ -123,6 +126,23 @@ fn down(vk: u16) -> bool {
 
 pub(crate) fn shortcut_held() -> bool {
     SHORTCUTS.iter().any(|&(_, vk)| down(vk))
+}
+
+impl Layout {
+    // Unmodified F1/F3/F4/F6 still belong to the game if a player bound them.
+    // Modified keys already stay out of the raw action stream.
+    pub(crate) fn system_shortcut(&self, code: KeyCode, held: impl Fn(u16) -> bool) -> bool {
+        let mut ctrl = false;
+        for (key, vk) in SHORTCUTS {
+            if held(vk) {
+                if !matches!(key, KeyCode::ControlLeft | KeyCode::ControlRight) {
+                    return false;
+                }
+                ctrl = true;
+            }
+        }
+        ctrl || self.keyboard(code).is_none()
+    }
 }
 
 pub(crate) fn pointer_button(button: winit::event::MouseButton) -> Option<Control> {
@@ -217,7 +237,9 @@ impl<Id: Copy + Eq> Seats<Id> {
             inside: false,
             pointer: pointer::Pointer::default(),
             enabled: [false; 2],
-            owners: [None; 2],
+            keyboard: None,
+            mice: pointer::Sources::new(),
+            motion_sources: VecDeque::new(),
             modifiers: [false; SHORTCUTS.len()],
             pending: Vec::new(),
             transfers: VecDeque::new(),
@@ -276,9 +298,13 @@ impl<Id: Copy + Eq> Seats<Id> {
         self.focus(ns, false, snapshot)
     }
 
-    pub fn resume(&mut self, ns: u64, profile: &Profile) -> Result<bool> {
+    pub fn resume(&mut self, ns: u64, profile: Option<&Profile>) -> Result<bool> {
         self.modifiers = SHORTCUTS.map(|(_, vk)| down(vk));
-        self.resume_with(ns, profile, snapshot)
+        if let Some(profile) = profile {
+            return self.resume_with(ns, profile, snapshot);
+        }
+        self.focus(ns, true, snapshot)?;
+        Ok(false)
     }
 
     fn resume_with(
@@ -291,8 +317,9 @@ impl<Id: Copy + Eq> Seats<Id> {
         if changed {
             self.room()?;
             let layout = Layout::for_play(&self.layout.schema, self.players.len(), profile)?;
-            if !self.layout.mouse_enabled() && layout.mouse_enabled() {
-                self.enabled[1] = true;
+            if self.layout.mouse_enabled() != layout.mouse_enabled() {
+                self.enabled[1] = layout.mouse_enabled();
+                self.mice = pointer::Sources::new();
             }
             // Even a very short menu must not reinterpret an earlier tap
             // in the same tick. Keep reacquisition and new events together.
@@ -352,6 +379,14 @@ impl<Id: Copy + Eq> Seats<Id> {
             if selected[i] && (i == 0 || self.layout.mouse_enabled()) {
                 self.enabled[i] = true;
                 for (button, down) in controls {
+                    let down = if i == 1 {
+                        let Some(down) = self.mice.snapshot(button.control, down) else {
+                            continue;
+                        };
+                        down
+                    } else {
+                        down
+                    };
                     self.push(ns, Event::ButtonState(button, down))?;
                 }
             }
@@ -368,7 +403,7 @@ impl<Id: Copy + Eq> Seats<Id> {
         if self.focused != focused {
             self.focused = focused;
             if !focused {
-                self.pointer.suspend();
+                self.release_pointer();
                 self.modifiers.fill(false);
                 for pad in &mut self.pads {
                     pad.forget();
@@ -397,12 +432,11 @@ impl<Id: Copy + Eq> Seats<Id> {
     ) -> Result<()> {
         if self.focused && key == KeyCode::F8 {
             self.pointer.resume();
-            // Rejoin only missing devices. Do not reset the other seat's held contribution.
-            self.acquire(
-                ns,
-                state(&self.layout),
-                self.enabled.map(|enabled| !enabled),
-            )?;
+            // An already active touchpad doesn't cover a mouse that
+            // arrived after the last acquisition.
+            let mut join = self.enabled.map(|enabled| !enabled);
+            join[1] |= self.mice.join();
+            self.acquire(ns, state(&self.layout), join)?;
         } else if self.focused && key == KeyCode::F2 && self.enabled[1] && self.layout.transfer {
             self.room()?;
             self.transfers
@@ -411,7 +445,15 @@ impl<Id: Copy + Eq> Seats<Id> {
         Ok(())
     }
 
-    pub fn window(&mut self, ns: u64, event: &WindowEvent, lobby: bool) -> Result<()> {
+    pub fn window(&mut self, ns: Option<u64>, event: &WindowEvent, lobby: bool) -> Result<()> {
+        // Crossing the client edge changes where the next raw input belongs
+        // even while pause has stopped the gameplay clock.
+        match event {
+            WindowEvent::CursorEntered { .. } => self.inside = true,
+            WindowEvent::CursorLeft { .. } => self.inside = false,
+            _ => {}
+        }
+        let Some(ns) = ns else { return Ok(()) };
         self.pointer.window(event, self.focused, self.inside);
         match event {
             WindowEvent::Focused(focus) => {
@@ -420,8 +462,6 @@ impl<Id: Copy + Eq> Seats<Id> {
                 }
                 self.focus(ns, *focus, snapshot)?;
             }
-            WindowEvent::CursorEntered { .. } => self.inside = true,
-            WindowEvent::CursorLeft { .. } => self.inside = false,
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,
@@ -457,47 +497,50 @@ impl<Id: Copy + Eq> Seats<Id> {
     pub fn device(&mut self, ns: u64, id: Id, event: DeviceEvent) -> Result<()> {
         let (button, state) = match event {
             DeviceEvent::Added | DeviceEvent::Removed => {
-                // Hotplug carries no class. An unclaimed snapshot cannot
-                // authorize a later arrival. Only removal can evict an owner.
-                let lost = (matches!(event, DeviceEvent::Removed)
-                    && self.owners.contains(&Some(id)))
-                .then_some(id);
-                for i in 0..2 {
-                    if self.enabled[i] && self.owners[i] == lost {
-                        if i == 0 {
-                            self.modifiers.fill(false);
-                        }
-                        self.owners[i] = None;
-                        self.enabled[i] = false;
-                        if i == 1 {
-                            self.pointer.suspend();
-                        }
-                        self.push(ns, Event::DeviceLost(i as u16))?;
-                    }
-                }
-                return Ok(());
+                return self.hotplug(ns, id, matches!(event, DeviceEvent::Removed));
             }
-            DeviceEvent::Key(key) => {
+            // Only the keyboard locks to one raw device. A touchpad
+            // and a mouse drive the same desktop pointer.
+            DeviceEvent::Key(key)
+                if self.focused
+                    && self.enabled[0]
+                    && self.keyboard.is_none_or(|owner| owner == id) =>
+            {
                 let PhysicalKey::Code(code) = key.physical_key else {
                     return Ok(());
                 };
                 if let Some(i) = SHORTCUTS.iter().position(|&(k, _)| code == k) {
-                    if self.accepts(0, id) {
-                        self.modifiers[i] = key.state.is_pressed();
-                    }
+                    self.modifiers[i] = key.state.is_pressed();
                     return Ok(());
                 }
                 let Some(button) = self.layout.keyboard(code) else {
                     return Ok(());
                 };
+                self.keyboard = Some(id);
+                if key.state.is_pressed() && self.modifiers.contains(&true) {
+                    // Gate repeats until key-up, even if Alt comes up first. A
+                    // snapshot never cancels a legitimate already-held binding.
+                    return self.push(ns, Event::ButtonState(button, true));
+                }
                 (button, key.state)
             }
-            DeviceEvent::Button { button, state }
-                if self.pointer.accepts(self.inside) || !state.is_pressed() =>
-            {
+            DeviceEvent::Button { button, state } if self.focused => {
                 let Some(button) = self.layout.mouse(button) else {
                     return Ok(());
                 };
+                if !self.enabled[1] {
+                    // Record the source of an already-held button for F8,
+                    // even when the previous mouse was the last to leave.
+                    self.mice.added(id);
+                }
+                if !self.mice.edge(
+                    id,
+                    button.control,
+                    state.is_pressed(),
+                    self.pointer.accepts(self.inside),
+                ) {
+                    return Ok(());
+                }
                 (button, state)
             }
             DeviceEvent::MouseMotion { delta: (x, y) } => {
@@ -512,26 +555,66 @@ impl<Id: Copy + Eq> Seats<Id> {
             }
             _ => return Ok(()),
         };
-        let index = usize::from(button.device);
-        if self.accepts(index, id) {
-            self.owners[index] = Some(id);
-            if index == 0 && state.is_pressed() && self.modifiers.contains(&true) {
-                // Gate repeats until key-up, even if Alt comes up first. A
-                // snapshot never cancels a legitimate already-held binding.
-                return self.push(ns, Event::ButtonState(button, true));
+        self.push(ns, Event::Button(button, state.is_pressed()))
+    }
+
+    fn mouse_active(&self) -> bool {
+        self.focused && self.enabled[1]
+    }
+
+    fn hotplug(&mut self, ns: u64, id: Id, removed: bool) -> Result<()> {
+        let keyboard = removed && self.keyboard == Some(id);
+        let released = if removed { self.mice.removed(id) } else { None };
+        // An arrival or unidentified removal invalidates only unclaimed
+        // snapshots. Removing one pointer leaves every survivor armed.
+        let unknown = !keyboard && released.is_none();
+        if self.enabled[0] && (keyboard || (unknown && self.keyboard.is_none())) {
+            self.keyboard = None;
+            self.modifiers.fill(false);
+            self.enabled[0] = false;
+            self.push(ns, Event::DeviceLost(0))?;
+        }
+        if !self.enabled[1] {
+            return Ok(());
+        }
+        if !self.mice.active() && (unknown || released.is_some()) {
+            self.enabled[1] = false;
+            self.release_pointer();
+            self.push(ns, Event::DeviceLost(1))?;
+        } else if let Some(mut buttons) = released {
+            // Only this tick's unsampled motion from the lost source is
+            // discarded. Earlier ticks may still be waiting for catch-up.
+            let tick = tick_at(ns.max(self.input_floor_ns), TICK_HZ);
+            let mut sources = self.motion_sources.iter().rev();
+            for e in self
+                .pending
+                .iter_mut()
+                .rev()
+                .take_while(|e| tick_at(e.ns, TICK_HZ) == tick)
+            {
+                if let Event::Relative { motion, wheel, .. } = &mut e.event
+                    && sources.next() == Some(&id)
+                {
+                    *motion = [0; 2];
+                    *wheel = [0; 2];
+                }
             }
-            self.push(ns, Event::Button(button, state.is_pressed()))?;
+            while buttons != 0 {
+                let control = buttons.trailing_zeros() as u16;
+                buttons &= buttons - 1;
+                self.push(ns, Event::Button(Button { device: 1, control }, false))?;
+            }
+        } else if !removed {
+            self.mice.added(id);
         }
         Ok(())
     }
 
-    fn accepts(&self, index: usize, id: Id) -> bool {
-        self.focused && self.enabled[index] && self.owners[index].is_none_or(|owner| owner == id)
-    }
-
     fn relative(&mut self, ns: u64, id: Id, motion: [i32; 2], wheel: [i32; 2]) -> Result<()> {
-        if self.pointer.accepts(self.inside) && self.layout.deltas && self.accepts(1, id) {
-            self.owners[1] = Some(id);
+        if self.layout.deltas
+            && self.mouse_active()
+            && self.mice.motion(id, self.pointer.accepts(self.inside))
+        {
             self.push(
                 ns,
                 Event::Relative {
@@ -540,6 +623,7 @@ impl<Id: Copy + Eq> Seats<Id> {
                     wheel,
                 },
             )?;
+            self.motion_sources.push_back(id);
         }
         Ok(())
     }
@@ -551,13 +635,14 @@ impl<Id: Copy + Eq> Seats<Id> {
     ) -> Option<&'static str> {
         self.pointer
             .request(ax_core::game::MouseMode::requested(views));
-        if self.focused && self.enabled[1] {
-            return self.pointer.present(window, self.menu);
+        if self.mouse_active() {
+            return self.pointer.present(window, self.menu, self.mice.waiting());
         }
         None
     }
 
     pub fn release_pointer(&mut self) {
+        self.mice.suspend();
         self.pointer.suspend();
     }
 
@@ -639,6 +724,9 @@ impl<Id: Copy + Eq> Seats<Id> {
                     Event::Button(RIGHT, down) | Event::ButtonState(RIGHT, down) => {
                         self.mouse_down = down
                     }
+                    Event::Relative { .. } => {
+                        self.motion_sources.pop_front();
+                    }
                     Event::FocusLost => self.mouse_down = true, // unknown until reacquisition
                     Event::DeviceLost(d) if d == RIGHT.device => self.mouse_down = true,
                     _ => {}
@@ -669,6 +757,7 @@ impl<Id: Copy + Eq> Seats<Id> {
     // clock yet. Never queue lobby movement, taps or transfers for tick zero.
     pub fn controls_ready(&mut self) -> Result<bool> {
         self.pending.clear();
+        self.motion_sources.clear();
         self.transfers.clear();
         self.poll_pads(0)?;
         // Loaded is a commitment. A later hotplug can be repaired with F8
@@ -695,7 +784,10 @@ impl<Id: Copy + Eq> Seats<Id> {
     }
 
     fn begin_with(&mut self, state: impl FnOnce(&Layout) -> Snapshot) -> Result<()> {
+        // Start from the aggregate button snapshot, never from lobby downs.
+        self.mice.suspend();
         self.pending.clear();
+        self.motion_sources.clear();
         self.transfers.clear();
         for pad in &mut self.pads {
             pad.forget();
@@ -722,23 +814,8 @@ impl<Id: Copy + Eq> Seats<Id> {
         }
     }
 
-    // Unmodified F1/F3/F4 still belong to the game if a player bound them.
-    // Modified keys already stay out of the raw action stream.
     pub fn system_shortcut(&self, code: KeyCode) -> bool {
-        self.monitor_key(code, down)
-    }
-
-    fn monitor_key(&self, code: KeyCode, held: impl Fn(u16) -> bool) -> bool {
-        let mut ctrl = false;
-        for (key, vk) in SHORTCUTS {
-            if held(vk) {
-                if !matches!(key, KeyCode::ControlLeft | KeyCode::ControlRight) {
-                    return false;
-                }
-                ctrl = true;
-            }
-        }
-        ctrl || self.layout.keyboard(code).is_none()
+        self.layout.system_shortcut(code, down)
     }
 
     fn show_presses(&self) -> bool {
@@ -841,12 +918,20 @@ impl<Id: Copy + Eq> Seats<Id> {
         } else {
             ""
         };
-        let controls = if self.menu {
-            format!("{} | F5: Reset | Esc: Launcher | ", self.menu_hint())
-        } else if self.live_frame.is_some() {
-            "F5: Reset | Esc: Launcher | ".to_owned()
+        let pause = if self.layout.keyboard(KeyCode::F6).is_some() {
+            "Ctrl+F6: Pause"
         } else {
-            String::new()
+            "F6: Pause"
+        };
+        let controls = if self.menu {
+            format!(
+                "{} | {pause} | F5: Reset | Esc: Launcher | ",
+                self.menu_hint()
+            )
+        } else if self.live_frame.is_some() {
+            format!("{pause} | F5: Reset | Esc: Launcher | ")
+        } else {
+            format!("{pause} | ")
         };
         let keyboard = self.players[0] + 1;
         let second = self.players.get(1).map_or(2, |&i| i as u8 + 1);

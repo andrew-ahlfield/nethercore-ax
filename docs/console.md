@@ -376,9 +376,9 @@ With `--size WIDTHxHEIGHT`, Console writes the final display pixels at that size
 
 In regular play, `graphics.resize_ack` means the window reported a drawable client size different from the configured surface. Initial and same-size events do not count. The flag stays true across later redraws. Use `graphics.last_frame.size` and `presented` to verify the resulting image independently. In `check-window` the acknowledgement requires the prescribed second size after all first-size submissions.
 
-Console tries native resolution first. If an interactive frame needs a larger HUD lookup buffer than the device supports or runs out of target memory, Console tries a smaller image and scales it to fill the same window. The recorded views, camera aspect, HUD layout and pointer coordinates stay tied to the window. Check `graphics.last_frame.render_size` against `size` and look for `fallback_reason`. `graphics.last_fallback` keeps the most recent reduction even after native rendering resumes.
+Console tries native resolution first. If an interactive frame needs a larger HUD lookup buffer than the device supports or runs out of target memory, Console tries a smaller image and scales it to fill the same window. The recorded views, camera aspect, HUD layout and pointer coordinates stay tied to the window. Press **F3** during play to compare the window size (**Out**) with the actual image size (**Render**). When they differ, the monitor shows whether Console reduced the image to fit HUD buffers or display memory. In a window report, compare `graphics.last_frame.render_size` with `size` and look for `fallback_reason`. `graphics.last_fallback` keeps the most recent reduction even after native rendering resumes.
 
-During a resize or surface reconfiguration, Console can keep the previous image and request a redraw. See `graphics.refused_resize`, `graphics.refused_tick` and `graphics.resize_reason` in the window report. If that redraw fails at the same size, or a frame fails at a fixed size, Console reports the error. A smaller image cannot fix a game graphics reservation failure (`frame_memory`). Explicit picture checks always require the requested size. If a check stops on a particular frame, `failed_tick` identifies the recording that failed. A two-frame check can fail on either tick.
+During a resize or surface reconfiguration, Console can keep the previous image for one redraw. See `graphics.refused_resize`, `graphics.refused_tick` and `graphics.resize_reason` in the window report. If the redraw also fails, Console reports the error even if the window changed size again. A successful submission restores the retry. At a fixed size, Console reports a failure immediately. A smaller image cannot fix a game graphics reservation failure (`frame_memory`). Explicit picture checks always require the requested size. If a check stops on a particular frame, `failed_tick` identifies the recording that failed. A two-frame check can fail on either tick.
 
 `charges.planned_graphics` covers Game resources such as mesh buffers, textures and draw data. `charges.display` estimates host memory for the display, including color, depth, one output image, HUD sample indices and any requested readback. It excludes driver overhead and additional swapchain images. At 3840×2160 a single 3D view needs about 126.6 MiB for output, color and depth. None of those bytes use the Game’s 256 MiB graphics allowance.
 
@@ -717,9 +717,21 @@ After a disconnect the launcher distinguishes leaving locally, a connection clos
 
 ## Local controls on Windows
 
+### Pause a local game
+
+Press **F6** or the **Pause** key during **Play locally**, or open **F1 → Pause game**. If the game uses F6, press **Ctrl+F6**. The Console freezes all local players and game audio together, even when the cartridge has no pause menu. You can resize the window or switch apps and the game stays paused.
+
+Press the shortcut again or press **Esc** to resume. In launcher play you can also click the **Paused** bar. The game continues from the same tick. Time spent paused adds no catch-up steps. Release held controls and center the sticks before using them again. Esc during play returns to the launcher.
+
+**Workshop Run**, **`ax-devkit play`** and live **`window --split-kbm`** accept the same pause keys. Only time you explicitly pause is excluded from the live test watchdog. A 3,600-tick test still gives you 30 seconds of play. Automated tests and recorded playback keep their usual timing.
+
+Online matches keep running. A game can also offer its own menu or pause rules using [Start and Select](luau-reference.md#suggest-controls-and-show-live-prompts).
+
+### Help and bindings
+
 During a game started from the Windows launcher, press **F1** for shortcuts and choose **Controls**. If a game binding uses F1, F3 or F4, hold **Ctrl** with that key to use the Console command. Help shows the shortcuts for this match. You can edit your local players’ buttons after the round starts, including as a guest.
 
-**The match continues** against AI and online. Opening help frees the pointer and releases gameplay input for everyone on this PC. Menu actions stay out of the match. Press **Esc** to back out, then choose **Resume play** or press **Esc** on the shortcut screen. Release held buttons and center the sticks before using the new bindings. Click inside the game or press **F8** to resume captured mouse control. Command-line runs, timed recordings and replays do not open this editor.
+**Opening help leaves the match running**, including against AI and online. It frees the pointer and releases gameplay input for everyone on this PC. Menu actions stay out of the match. Press **Esc** to back out, then choose **Resume play** or press **Esc** on the shortcut screen. Release held buttons and center the sticks before using the new bindings. Click inside the game or press **F8** to resume captured mouse control. Command-line runs, timed recordings and replays do not open this editor.
 
 Open the game in Windows Console and choose **Controls**. Use **Next player** to select a local player and **Next** to see more actions. When the author includes help, select an action to read the full description. For a button, choose an existing control to change or **Add another control**, then press the key, mouse button or assigned controller button. **Esc** cancels. **Backspace** removes the selected binding. A conflict names the other action so you can swap or cancel. **Reset** restores the selected player's defaults. Console warns before reclaiming a default button another player uses. Movement keys and Console shortcuts stay reserved.
 
@@ -773,7 +785,11 @@ ax-console run game.axrom --session session.json --ticks 3600 --input-schema sch
 
 Compare `receipt/report.json` and `replay/report.json`. Look for matching Console, ROM, context, actions and input hashes, 3,600 updates, last confirmed tick 3599 and an identical `result` including its tick.
 
-Windows raw events are timestamped on delivery against the drive's monotonic origin, not the hardware clock. Equal times retain delivery order. More than 4096 pending transitions and transfer requests aborts instead of dropping edges. The first bound event per class selects its device until removal. An arrival or unidentified removal requires F8 again for any still-unclaimed class, not for an established owner. F8 and focus recovery read the window thread's message state, not later queued changes. Windows aggregates acquisition state by class. Holding Alt, Windows or Ctrl when a gameplay key goes down reserves that press through key-up. This specific check covers one keyboard and one mouse.
+Windows raw events are timestamped on delivery against the drive's monotonic origin, not the hardware clock. Equal times retain delivery order. More than 4096 pending transitions and transfer requests aborts instead of dropping edges. The first bound keyboard event selects that keyboard until removal. Holding Alt, Windows or Ctrl when a gameplay key goes down reserves that press through key-up.
+
+A laptop touchpad and a separate mouse share the same pointer and seat. Both can aim or scroll. If both hold the same button, it stays down until the last release. Unplugging one leaves the other's buttons and motion active. A pad on that seat can stay active throughout. Removing the last mouse binding in Controls also disables capture unless the game reads a delta action.
+
+After plugging in a new mouse or reconnecting one, release its buttons and press **F8**. If a touchpad is already active, it keeps working. Releasing the touchpad cannot turn a button held on the new mouse into a fresh press. Moving or clicking the new mouse frees the pointer and shows the F8 prompt until you connect it. An arrival or unidentified removal also requires F8 for a device class that has yet to send input. F8 and focus recovery read the window thread's current message state. A button held at acquisition must return to neutral before it can fire.
 
 Windows 11 (build 26200): `cargo test --locked --release --bin ax-console local:: -- --nocapture` exercises generated events across dispatch cadences. `cargo test --locked --release --test console unarmed_window -- --ignored` exercises a real unarmed window, recording, rejection and CPU replay. Neither demonstrates physical presses, focus recovery or unplug. Those checks remain pending; this is not hardware qualification.
 

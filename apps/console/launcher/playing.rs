@@ -26,6 +26,7 @@ pub(crate) struct Playing {
     digest: [u8; 32],
     players: Vec<u8>,
     online: bool,
+    paused: bool,
     sound: Option<crate::audio::Playback>,
     device: Option<&'static str>,
     shared: bool,
@@ -73,6 +74,7 @@ impl Launcher<'_> {
             digest,
             library: self.library.clone(),
             online,
+            paused: false,
             players: vec![],
             shared: false,
             sound: None,
@@ -87,6 +89,10 @@ impl Launcher<'_> {
 impl Playing {
     pub fn active(&self) -> bool {
         self.bindings.guide.is_some()
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused
     }
 
     pub fn attach_audio(&mut self, sound: crate::audio::Playback) {
@@ -145,6 +151,7 @@ impl Playing {
                     self.warning.as_ref().and_then(|w| w.get().copied()),
                 )?;
                 p.set("online", self.online)?;
+                p.set("paused", self.paused())?;
                 if let Some(sound) = &self.sound
                     && let Some(levels) = sound.levels()
                 {
@@ -165,6 +172,7 @@ impl Playing {
                     ("f1", KeyCode::F1),
                     ("f3", KeyCode::F3),
                     ("f4", KeyCode::F4),
+                    ("f6", KeyCode::F6),
                 ] {
                     data.set(name, layout.keyboard(key).is_some())?;
                 }
@@ -251,6 +259,9 @@ impl Playing {
             } if focused && event.state.is_pressed() && !event.repeat => match event.physical_key {
                 PhysicalKey::Code(KeyCode::ArrowLeft) => "Left",
                 PhysicalKey::Code(KeyCode::ArrowRight) => "Right",
+                PhysicalKey::Code(code @ (KeyCode::F6 | KeyCode::Pause)) => {
+                    return self.pause_key(code, crate::local::down, art);
+                }
                 PhysicalKey::Code(KeyCode::F9) if !self.bindings.listening() => {
                     if let Some(sound) = &self.sound {
                         sound.toggle();
@@ -276,6 +287,21 @@ impl Playing {
         Ok(true)
     }
 
+    fn pause_key(
+        &mut self,
+        code: KeyCode,
+        held: impl Fn(u16) -> bool,
+        art: &Artwork,
+    ) -> Result<bool> {
+        // The guide reflects edits immediately. Seats adopts them on resume.
+        let guide = self.bindings.guide.as_ref().unwrap();
+        if self.online || guide.listening.is_some() || !guide.layout.system_shortcut(code, held) {
+            return Ok(false);
+        }
+        self.action("pause", [-1.; 2], art)?;
+        Ok(true)
+    }
+
     fn action(&mut self, event: &str, point: [f64; 2], art: &Artwork) -> Result<()> {
         let (request, _) = self.dispatch(event, point, art)?;
         let Some(request) = request else {
@@ -290,7 +316,11 @@ impl Playing {
         };
         self.message = "";
         match op.as_str() {
-            "close" => self.bindings.guide = None,
+            "pause" if !self.online => self.paused = true,
+            "close" => {
+                self.paused = false;
+                self.bindings.guide = None;
+            }
             "show" => {
                 let g = self.bindings.guide.as_mut().unwrap();
                 let seat: usize = request.get("seat").map_err(invalid)?;
@@ -389,6 +419,15 @@ fn online_guide_follows_admitted_cartridge_and_real_local_order() {
     };
     assert!(shows(&panel, "Esc Disconnect") && !shows(&panel, "F5") && !shows(&panel, "F9"));
     assert!(shows(&panel, "F3 Connection details"));
+    assert!(!shows(&panel, "Pause"));
+    let pause_key = |p: &mut Playing, key, ctrl: bool| {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_LCONTROL;
+        p.pause_key(key, |vk| ctrl && vk == VK_LCONTROL, &art)
+            .unwrap()
+    };
+    assert!(!pause_key(&mut panel, KeyCode::F6, true));
+    panel.action("pause", [-1.; 2], &art).unwrap();
+    assert!(!panel.paused() && shows(&panel, "Online match continues"));
     let press = |p: &mut Playing, event| p.action(event, [-1.; 2], &art).unwrap();
     press(&mut panel, "Enter");
     assert!(shows(&panel, "Online controls    P4") && shows(&panel, "Jump the gap"));
@@ -468,4 +507,51 @@ fn online_guide_follows_admitted_cartridge_and_real_local_order() {
     let reopened = crate::audio::Playback::default();
     other.attach_audio(reopened.clone());
     assert!(!reopened.muted() && reopened.levels() == sound.levels());
+
+    other.open(&seats, None, &art).unwrap();
+    assert!(shows(&other, "F6 Pause"));
+    for key in ["Down", "Down", "Enter"] {
+        press(&mut other, key);
+    }
+    press(&mut other, "blur");
+    assert!(shows(&other, "Paused") && !shows(&other, "continues"));
+    press(&mut other, "Escape");
+    assert!(!other.active() && !other.paused());
+    other.open(&seats, None, &art).unwrap();
+    press(&mut other, "pause");
+    assert!(other.paused());
+    click(&mut other, 206., 248.);
+    assert!(!other.active() && !other.paused());
+    assert!(!reopened.muted() && reopened.levels() == sound.levels());
+
+    // The new binding is visible in the menu before the game regains input.
+    for binding in [KeyCode::F6, KeyCode::KeyK] {
+        other.open(&seats, None, &art).unwrap();
+        for key in ["Enter", "Down", "Enter", "Enter"] {
+            press(&mut other, key);
+        }
+        assert!(other.bindings.listening());
+        assert!(!pause_key(&mut other, KeyCode::F6, false));
+        assert_eq!(
+            other.bindings.bind_button(Control::keyboard(binding)),
+            "Controls saved."
+        );
+        for key in ["Escape", "Escape"] {
+            press(&mut other, key);
+        }
+        let mapped = binding == KeyCode::F6;
+        assert!(pause_key(&mut other, KeyCode::F6, mapped));
+        assert!(other.paused());
+        assert_eq!(shows(&other, "Ctrl+F6 or Esc"), mapped);
+        if mapped {
+            pause_key(&mut other, KeyCode::F6, false);
+            assert!(other.paused(), "bare game F6 resumed the launcher");
+        }
+        assert!(pause_key(
+            &mut other,
+            if mapped { KeyCode::F6 } else { KeyCode::Pause },
+            mapped
+        ));
+        assert!(!other.active() && !other.paused());
+    }
 }
