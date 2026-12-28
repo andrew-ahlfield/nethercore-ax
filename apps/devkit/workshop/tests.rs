@@ -120,6 +120,7 @@ fn cancel_or_replace_during_open() -> Result<()> {
         "sidecar",
     ] {
         let (send, ready) = std::sync::mpsc::channel();
+        let placed = std::cell::Cell::new(0);
         let mut job = Opening::start(&root, SOURCES, 2 << 20, move || {
             let _ = send.send(());
         })
@@ -155,10 +156,9 @@ fn cancel_or_replace_during_open() -> Result<()> {
             _ => (),
         }
         let start = Instant::now();
-        let mut placed = 0;
         let failure = loop {
-            match App::opened(&mut job, |_| {
-                placed += 1;
+            match App::opened(&mut job, async |_| {
+                placed.set(placed.get() + 1);
                 if case == "placement" {
                     Err("placement refused".into())
                 } else {
@@ -177,7 +177,7 @@ fn cancel_or_replace_during_open() -> Result<()> {
         match case {
             "click" | "escape" => {
                 assert_eq!(failure, "Open cancelled.");
-                assert_eq!(placed, 0);
+                assert_eq!(placed.get(), 0);
             }
             "placement" => assert_eq!(failure, "placement refused"),
             "manifest" => {
@@ -569,6 +569,104 @@ fn pointer_motion_only_delivers_a_drag() -> Result<()> {
     without_layout("Backspace", "", point)?;
     app.dispatch("Enter", "", point, SIZE)?;
     app.check("d.dirty and r.plinth.translation[2]==4")
+}
+
+#[test]
+fn deferred_room_edit() -> Result<()> {
+    let scratch = projects::Scratch::new()?;
+    let root = scratch.0.join("room");
+    copy_room(&root)?;
+    let manifest = root.join("ax.toml");
+    let saved = fs::read(&manifest)?;
+    let mesh = root.join("globe/mesh.json");
+    let bytes = fs::read(&mesh)?;
+    let replace = |data: &[u8], time| -> Result<()> {
+        fs::write(&mesh, data)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&mesh)?
+            .set_modified(time)?;
+        Ok(())
+    };
+    let app = App::start(Some(&root))?;
+    app.click("node:plinth")?;
+    app.enter("translation1", "1")?;
+    app.enter("translation1", "2")?;
+    app.click("undo")?;
+    let project = app.project.as_ref().unwrap();
+    let before = project.revision();
+    let budgets = Budgets::new(32 << 20);
+    let mut job = None;
+
+    // A changed file version forces a content check, even on fast local drives.
+    let time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    replace(&bytes, time)?;
+    app.click("translation1")?;
+    app.dispatch("text", "3", [0.; 2], SIZE)?;
+    app.deliver("Enter", "", [0.; 2], SIZE, &budgets)?;
+    app.request_save(&mut job)?;
+    app.dispatch("Enter", "", [0.; 2], SIZE)?;
+    app.highlighted("cancelSave", SIZE)?;
+    app.check("not s.request and s.saving and d.dirty and r.plinth.translation[1]==1")?;
+    app.dispatch("Escape", "", [0.; 2], SIZE)?;
+    app.request_save(&mut job)?;
+    assert!(job.is_none());
+    app.check("not s.saving and s.focus=='translation1'")?;
+    app.dispatch("Escape", "", [0.; 2], SIZE)?;
+
+    // Dragging shows a temporary position. The original must remain on screen
+    // if the artwork changed while the window was inactive before its first poll.
+    let [x, y] = app.point("drag")?;
+    let original = app.state.get::<Table>("world")?;
+    app.dispatch("down", "", [x, y], SIZE)?;
+    app.dispatch("move", "", [x + 80., y], SIZE)?;
+    assert_ne!(app.state.get::<Table>("world")?, original);
+    app.deliver("up", "", [x + 80., y], SIZE, &budgets)?;
+    app.request_save(&mut job)?;
+    assert_eq!(app.state.get::<Table>("world")?, original);
+    app.check("s.saving and not s.capture and r.plinth.translation[1]==1")?;
+    let mut changed = bytes.clone();
+    changed[0] ^= 1;
+    replace(&changed, time)?;
+    while !app.poll_save(&mut job)? {
+        std::thread::yield_now();
+    }
+    app.check("not s.saving and s.message:find('mesh.json changed',1,true) and r.plinth.translation[1]==1")?;
+    assert_eq!(app.state.get::<Table>("world")?, original);
+    assert_eq!(project.revision(), before);
+
+    replace(&bytes, time)?;
+    let start_redo = |job: &mut Option<Save>| -> Result<()> {
+        let p = app.point("redo")?;
+        app.dispatch("down", "", p, SIZE)?;
+        app.deliver("up", "", p, SIZE, &budgets)?;
+        app.request_save(job)?;
+        app.check("s.saving and r.plinth.translation[1]==1")
+    };
+    start_redo(&mut job)?;
+    app.dispatch("close", "", [0.; 2], SIZE)?;
+    app.request_save(&mut job)?;
+    app.check("not s.close and s.confirm and not s.saving")?;
+    assert_eq!(project.revision(), before);
+    app.click("redo")?;
+    app.check("d.dirty and r.plinth.translation[1]==2")?;
+    app.click("undo")?;
+    app.check("d.dirty and r.plinth.translation[1]==1")?;
+    // Another lease returns to the same text. Its revision is still different.
+    replace(&bytes, time + std::time::Duration::from_secs(10))?;
+    start_redo(&mut job)?;
+    let (vm, _grant) = project.grant(ax_core::cartridge::export::document::Access::Edit)?;
+    vm.run(|lua| lua.load(
+        "for _,op in {'undo','redo'} do local d=project.read('ax.toml'); assert(project[op]('ax.toml',d.revision)) end"
+    ).exec())?;
+    let newer = project.revision();
+    while !app.poll_save(&mut job)? {
+        std::thread::yield_now();
+    }
+    app.check("s.message:find('document changed') and r.plinth.translation[1]==1")?;
+    assert_eq!(project.revision(), newer);
+    assert_eq!(fs::read(manifest)?, saved);
+    Ok(())
 }
 
 #[test]
@@ -1898,7 +1996,9 @@ fn paired_export() -> Result<()> {
             app.request_import(&mut slot, &jobs, &kit, root)?;
         }
         assert!(slot.is_some(), "{}", app.labels(narrow)?);
-        while !app.poll_import(&mut slot, &mut assets, &budgets, |m| Ok(m.id.to_string()))? {
+        while !app.poll_import(&mut slot, &mut assets, &budgets, async |m| {
+            Ok(m.id.to_string())
+        })? {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(app.play.is_none());
@@ -2028,7 +2128,9 @@ fn paired_export() -> Result<()> {
         app.request_import(&mut slot, &jobs, &kit, root)?;
         assert!(slot.is_some());
         let mut assets = Vec::new();
-        while !app.poll_import(&mut slot, &mut assets, &budgets, |m| Ok(m.id.to_owned()))? {
+        while !app.poll_import(&mut slot, &mut assets, &budgets, async |m| {
+            Ok(m.id.to_owned())
+        })? {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(assets, ["kite", "wing"]);
@@ -2083,7 +2185,7 @@ fn paired_export() -> Result<()> {
         app.dispatch("Escape", "", [0.; 2], narrow)?;
         app.request_import(&mut slot, &jobs, &kit, root)?;
         while slot.is_some() {
-            app.poll_import(&mut slot, &mut Vec::new(), &budgets, |_| {
+            app.poll_import(&mut slot, &mut Vec::new(), &budgets, async |_| {
                 panic!("unexpected upload")
             })?;
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -2140,7 +2242,7 @@ fn paired_export() -> Result<()> {
     app.enter("export", "new.axrom")?;
     app.request_import(&mut slot, &jobs, &root.join("missing.exe"), root)?;
     while slot.is_some() {
-        app.poll_import(&mut slot, &mut Vec::new(), &budgets, |_| {
+        app.poll_import(&mut slot, &mut Vec::new(), &budgets, async |_| {
             panic!("unexpected upload")
         })?;
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -4449,15 +4551,17 @@ fn placed_viewport() -> Result<()> {
         .get_texture_format_features(w::TextureFormat::Rgba8Unorm)
         .allowed_usages;
     let dir = materials("viewport")?;
-    let bind = |m: ax_core::cartridge::MeshAsset<'_>| {
-        placement(
+    let bind = async |m: ax_core::cartridge::MeshAsset<'_>| {
+        place_model(
             &device,
             &queue,
             usage,
             &budgets,
             &m,
             ax_graphics::Skinning::BindPose,
+            true,
         )
+        .await
     };
     let loaded = |root: &Path| -> Result<_> {
         let mut job = Opening::start(root, SOURCES, 2 << 20, || {}).map_err(|e| e.detail)?;
@@ -4901,6 +5005,68 @@ fn placed_viewport() -> Result<()> {
         "uv":vec![[0.75,0.75];6], "tangents":vec![[1,0,0,1];6],
         "images":{"size":[129,2],"layers":[vec![[255,0,0,255];258],vec![[0,0,255,255];258]]}
     });
+    {
+        use std::time::Duration;
+        // Force a yield after each aligned row. Only the first row of the
+        // first layer has transparency. The prior preview must remain drawable.
+        let mut split = source.clone();
+        split["surface"]["images"]["layers"][0][128][3] = 254.into();
+        fs::write(dir.join("mesh.json"), split.to_string())?;
+        let old = render(&reopened, SIZE, None)?;
+        let live =
+            || [Pool::Temporary, Pool::Display, Pool::Resident].map(|p| budgets.usage(p).live);
+        let prior = live();
+        let row = || {
+            budgets
+                .reserve(Pool::Temporary, budgets.remaining(Pool::Temporary) - 1024)
+                .unwrap()
+        };
+        for action in ["cancel", "close", "pressure"] {
+            let window = row();
+            let mut job = Opening::start(&dir, SOURCES, 2 << 20, || {}).map_err(|e| e.detail)?;
+            let start = Instant::now();
+            while !job.uploading() {
+                assert!(App::opened(&mut job, bind)?.is_none());
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(budgets.remaining(Pool::Temporary) >= 768);
+            drop(window);
+            assert_eq!(render(&reopened, SIZE, None)?, old);
+            match action {
+                "cancel" => job.cancel(),
+                "pressure" => {
+                    let _busy = budgets
+                        .reserve(Pool::Temporary, budgets.remaining(Pool::Temporary))
+                        .unwrap();
+                    assert_eq!(
+                        App::opened(&mut job, bind).err().unwrap().to_string(),
+                        "mesh_staging"
+                    );
+                }
+                _ => (),
+            }
+            drop(job);
+            assert_eq!(live(), prior);
+        }
+        let _window = row();
+        let (_, retry) = loaded(&dir)?;
+        let part = &retry[0].parts[0].0;
+        for (layer, blended) in [(1, true), (2, false)] {
+            let surface = Surface {
+                maps: [layer, 0, 0, 0],
+                ..Default::default()
+            };
+            let order = part.order(
+                surface,
+                Mat4::IDENTITY,
+                Vec3::ZERO,
+                glam::Mat3::IDENTITY,
+                &[],
+            )?;
+            assert_eq!(order.blended, blended);
+        }
+    }
     // ROM inspection uploads only the selected model. Its paint can live
     // in another declaration that has already left the viewport.
     {

@@ -6,15 +6,17 @@ use super::{
 use crate::host::{Bindings, HostVm, Meter, Profile, charge_native};
 use mlua::{Lua, Table, Value};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
+    pin::Pin,
     rc::{Rc, Weak},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, SyncSender, sync_channel},
     },
+    task::{Context, Poll, Waker},
     thread::JoinHandle,
 };
 use toml_edit::{Document, Item};
@@ -234,6 +236,41 @@ fn source_name(relative: &Path) -> Result<String, Diagnostic> {
         .replace(std::path::MAIN_SEPARATOR, "/"))
 }
 
+// A finished check can sit in an inactive window before the host commits.
+// A change in metadata can veto publication then, but can never replace a
+// content comparison on a drive without reliable file versions.
+pub struct RefreshCheck(Vec<(String, Observation)>);
+
+impl RefreshCheck {
+    fn confirm(self, root: &Path) -> Result<(), Diagnostic> {
+        for (name, before) in self.0 {
+            let versioned = matches!(before, Observation::Version(_));
+            if observe_file(root, &name, versioned)? != before {
+                return Err(format!("{name} changed").into());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(PartialEq)]
+enum Observation {
+    Version(FileVersion),
+    Unversioned(u64, Option<std::time::SystemTime>),
+}
+
+fn observe_file(root: &Path, name: &str, try_version: bool) -> Result<Observation, Diagnostic> {
+    let path = super::source_path(root, name)?;
+    super::with_input(&path, format_args!("{name}:1"), |f| {
+        if try_version && let Some(v) = version(&f) {
+            return Ok(Observation::Version(v));
+        }
+        let stat = f.metadata()?;
+        Ok(Observation::Unversioned(stat.len(), stat.modified().ok()))
+    })
+    .map_err(|e| Diagnostic::new("io", e))
+}
+
 fn source_version(root: &Path, name: &str) -> Result<Option<FileVersion>, Diagnostic> {
     let path = super::source_path(root, name)?;
     super::with_input(&path, format_args!("{name}:1"), |f| Ok(version(&f)))
@@ -315,7 +352,7 @@ impl Inputs {
                 meter: None,
                 cancel,
             },
-            false,
+            None,
         )
         .map_err(|e| e.detail)
     }
@@ -338,8 +375,39 @@ impl Inputs {
     /// Close the gap between the full local comparison and the event-loop
     /// swap. A missing or changed version always requires another full hash.
     pub fn recheck_refresh(&self, root: &Path, limits: SourceLimits) -> Result<(), String> {
-        self.verify_files(root, limits, Work::default(), true)
-            .map_err(|e| e.detail)
+        self.recheck_refresh_until(root, limits, None).map(drop)
+    }
+
+    pub fn recheck_refresh_until(
+        &self,
+        root: &Path,
+        limits: SourceLimits,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<RefreshCheck, String> {
+        let mut check = RefreshCheck(Vec::with_capacity(self.files.len()));
+        self.verify_files(
+            root,
+            limits,
+            Work {
+                meter: None,
+                cancel,
+            },
+            Some(&mut check),
+        )
+        .map_err(|e| e.detail)?;
+        Ok(check)
+    }
+
+    /// Final event-loop guard. The manifest can have been restored after
+    /// Refresh prepared a new editor, so always compare its exact bytes.
+    pub fn confirm_refresh(&self, root: &Path, check: RefreshCheck) -> Result<(), Diagnostic> {
+        check_root(root)?;
+        let (size, digest) = self
+            .files
+            .get(Path::new(NAME))
+            .ok_or("Missing project revision")?;
+        verify_content(&root.join(NAME), NAME, *size, digest, Work::default())?;
+        check.confirm(root)
     }
 
     fn verify_files(
@@ -347,13 +415,16 @@ impl Inputs {
         root: &Path,
         limits: SourceLimits,
         work: Work,
-        recheck: bool,
+        mut recheck: Option<&mut RefreshCheck>,
     ) -> Result<(), Diagnostic> {
         if !self.files.contains_key(Path::new(NAME)) {
             return Err("Missing project revision".into());
         }
         check_root(root)?;
         for (relative, (size, expected)) in &self.files {
+            if work.cancelled() {
+                return Err("Source check cancelled".into());
+            }
             if !relative
                 .components()
                 .all(|c| matches!(c, std::path::Component::Normal(_)))
@@ -392,11 +463,16 @@ impl Inputs {
                     format!("{name} exceeds the import allowance"),
                 ));
             }
-            if recheck
-                && let Some(Some(previous)) = self.versions.get(relative)
-                && source_version(root, &name)?.as_ref() == Some(previous)
-            {
-                continue;
+            if let Some(check) = recheck.as_mut() {
+                let current = observe_file(root, &name, true)?;
+                let unchanged = matches!(&current, Observation::Version(v)
+                    if self.versions.get(relative).and_then(Option::as_ref) == Some(v));
+                if name != NAME {
+                    check.0.push((name.clone(), current));
+                }
+                if unchanged {
+                    continue;
+                }
             }
             // Header reuse is optional. The full comparison below owns the
             // publication decision and names the changed file even if its
@@ -444,17 +520,21 @@ fn project_root(path: &Path) -> Result<PathBuf, Diagnostic> {
         .map_err(|_| Diagnostic::new("io", "cannot open project"))
 }
 
+type Placement<'a, T> =
+    Pin<Box<dyn Future<Output = Result<(T, super::Prepared), Diagnostic>> + 'a>>;
+
 /// The worker owns file reads and conversion. Only the caller can place a
 /// mesh or bind the finished document. Neither a VM nor a GPU crosses threads.
-pub struct Opening<T> {
+pub struct Opening<'a, T> {
     ready: Receiver<Option<super::Prepared>>,
-    resume: Option<SyncSender<()>>,
+    resume: Option<SyncSender<Option<super::Prepared>>>,
     stop: Arc<AtomicBool>,
     task: Option<JoinHandle<Result<Buffer, Diagnostic>>>,
+    placing: Option<Placement<'a, T>>,
     assets: Vec<T>,
 }
 
-impl<T> Opening<T> {
+impl<'a, T> Opening<'a, T> {
     pub fn start(
         path: &Path,
         sources: SourceLimits,
@@ -471,9 +551,12 @@ impl<T> Opening<T> {
                 let handoff = |mesh| -> Result<(), Diagnostic> {
                     send.send(mesh).map_err(|_| "Open cancelled.")?;
                     wake();
-                    // Let the display release this model's prepared bytes
-                    // before starting the next conversion.
-                    placed.recv().map_err(|_| "Open cancelled.".into())
+                    // Reclaim the decoded pixels here, before converting the
+                    // next model. Large page releases stall window redraws.
+                    placed
+                        .recv()
+                        .map(drop)
+                        .map_err(|_| "Open cancelled.".into())
                 };
                 let document = Buffer::load(
                     project_root(&path)?,
@@ -497,6 +580,7 @@ impl<T> Opening<T> {
             resume: Some(resume),
             stop,
             task: Some(task),
+            placing: None,
             assets: Vec::new(),
         })
     }
@@ -504,22 +588,45 @@ impl<T> Opening<T> {
     pub fn cancel(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.resume.take();
+        self.placing = None;
+    }
+
+    pub fn uploading(&self) -> bool {
+        self.placing.is_some()
     }
 
     /// Call once per event-loop turn. Keep the old project until this and
     /// the new Editor binding both succeed. Drop the job on any error.
     pub fn poll(
         &mut self,
-        place: impl FnOnce(crate::cartridge::MeshAsset<'_>) -> Result<T, String>,
+        place: impl AsyncFnOnce(crate::cartridge::MeshAsset<'_>) -> Result<T, String> + 'a,
     ) -> Result<Option<(Project, Vec<T>)>, Diagnostic> {
         let task = self.task.as_ref().ok_or("Open already finished.")?;
-        if let Some(resume) = &self.resume
-            && let Ok(mesh) = self.ready.try_recv()
-        {
-            if let Some(mesh) = mesh {
-                self.assets.push(mesh.visit(place)?);
+        if let Some(resume) = &self.resume {
+            if self.placing.is_none()
+                && let Ok(mesh) = self.ready.try_recv()
+            {
+                if let Some(mesh) = mesh {
+                    self.placing = Some(Box::pin(async move {
+                        let asset = place(mesh.asset()?).await.map_err(Diagnostic::from)?;
+                        Ok((asset, mesh))
+                    }));
+                } else {
+                    resume.send(None).map_err(|_| "Project reader stopped.")?;
+                }
             }
-            resume.send(()).map_err(|_| "Project reader stopped.")?;
+            if let Some(placing) = &mut self.placing
+                && let Poll::Ready(asset) = placing
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+            {
+                let (asset, mesh) = asset?;
+                self.assets.push(asset);
+                self.placing = None;
+                resume
+                    .send(Some(mesh))
+                    .map_err(|_| "Project reader stopped.")?;
+            }
         }
         if !task.is_finished() {
             return Ok(None);
@@ -537,7 +644,7 @@ impl<T> Opening<T> {
     }
 }
 
-impl<T> Drop for Opening<T> {
+impl<T> Drop for Opening<'_, T> {
     fn drop(&mut self) {
         if let Some(task) = self.task.take() {
             self.cancel();
@@ -548,32 +655,63 @@ impl<T> Drop for Opening<T> {
 
 /// Host-only lease. Dropping it revokes even a cached guest function.
 #[must_use]
-pub struct Grant {
-    access: Rc<Access>,
+pub struct Grant(Rc<Lease>);
+
+struct Lease {
+    access: Access,
     project: Weak<RefCell<Buffer>>,
+    deferred: Option<Cell<Option<Save>>>,
 }
 
-/// A validation of one immutable edit. Only the submitting Editor can
-/// commit it. Dropping the operation before commit leaves the file alone.
+enum Check<'a> {
+    Save,
+    Edit,
+    VersionsOnly,
+    Deferred(&'a mut RefreshCheck),
+}
+
+enum Edit {
+    Text(Arc<str>),
+    History(usize),
+}
+
+/// A check of one immutable document. Only the submitting Editor can
+/// apply it. Dropping the operation leaves history and the file alone.
 pub struct Save {
-    grant: Weak<Access>,
-    project: Weak<RefCell<Buffer>>,
+    grant: Weak<Lease>,
+    edit: Option<Edit>,
     cancel: Arc<AtomicBool>,
-    task: Option<JoinHandle<Result<Buffer, Diagnostic>>>,
+    task: Option<JoinHandle<Result<(Buffer, RefreshCheck), Diagnostic>>>,
     resume: Option<std::sync::mpsc::SyncSender<()>>,
 }
 
 impl Grant {
+    /// Only the built-in scene editor can defer an edit to the window loop.
+    pub fn take_edit(&self) -> Option<Save> {
+        self.0.deferred.as_ref()?.take()
+    }
+
     /// Check a scene Save without running file scans on the window thread.
     pub fn save(&self, revision: &str) -> Result<Save, Diagnostic> {
-        if *self.access != Access::EditAndSave {
+        if self.0.access != Access::EditAndSave {
             return Err(Diagnostic::new("denied", "operation not granted"));
         }
-        let project = self.project.upgrade().ok_or("project closed")?;
-        let mut snapshot = project.borrow().clone();
+        let project = self.0.project.upgrade().ok_or("project closed")?;
+        let snapshot = project.borrow().clone();
         if revision != snapshot.revision {
             return Err(Diagnostic::new("stale", "read the current revision"));
         }
+        Save::start(&self.0, snapshot, None)
+    }
+}
+
+impl Save {
+    fn start(
+        grant: &Rc<Lease>,
+        mut snapshot: Buffer,
+        edit: Option<Edit>,
+    ) -> Result<Self, Diagnostic> {
+        let saving = edit.is_none();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         let (resume, active) = std::sync::mpsc::sync_channel(0);
@@ -587,26 +725,33 @@ impl Grant {
                     meter: Some((&meter, document_units(current.len()))),
                     cancel: Some(&stop),
                 };
-                snapshot.validate(&current, work, true)?;
+                if saving {
+                    snapshot.validate(&current, work, true)?;
+                }
                 // The window can be inactive for a long time. Wait for a
                 // fresh poll before the final check. Even one changed file
                 // (or a filesystem without versions) can need a full reread.
                 active.recv().map_err(|_| "save cancelled")?;
-                snapshot.recheck(work)?;
-                Ok(snapshot)
+                let mut guard = RefreshCheck(Vec::new());
+                if saving {
+                    snapshot.recheck(work)?;
+                } else {
+                    // The dispatch already checked the edit's syntax, scope
+                    // and local versions. Wait for the poll to read bytes once.
+                    snapshot.catalog(work, Check::Deferred(&mut guard))?;
+                }
+                Ok((snapshot, guard))
             })
             .map_err(|e| Diagnostic::new("io", e.to_string()))?;
         Ok(Save {
-            grant: Rc::downgrade(&self.access),
-            project: self.project.clone(),
+            grant: Rc::downgrade(grant),
+            edit,
             cancel,
             task: Some(task),
             resume: Some(resume),
         })
     }
-}
 
-impl Save {
     /// Called by the event loop, serialized with cancellation and other edits.
     pub fn poll(&mut self) -> Result<bool, Diagnostic> {
         let task = self.task.as_ref().ok_or("save already finished")?;
@@ -615,19 +760,20 @@ impl Save {
             let _ = self.resume.as_ref().unwrap().try_send(());
             return Ok(false);
         }
-        let checked = self
+        let (checked, guard) = self
             .task
             .take()
             .unwrap()
             .join()
             .map_err(|_| "save check stopped")??;
-        let project = self.project.upgrade().ok_or("project closed")?;
+        let grant = self
+            .grant
+            .upgrade()
+            .ok_or_else(|| Diagnostic::new("expired", "grant expired"))?;
+        let project = grant.project.upgrade().ok_or("project closed")?;
         let mut live = project.borrow_mut();
-        if self.grant.upgrade().is_none() {
-            return Err(Diagnostic::new("expired", "grant expired"));
-        }
         if live.revision != checked.revision || live.saved != checked.saved {
-            return Err(Diagnostic::new("stale", "document changed during save"));
+            return Err(Diagnostic::new("stale", "document changed during check"));
         }
         // Refresh can replace the catalog without editing the scene.
         if live
@@ -635,9 +781,18 @@ impl Save {
             .artwork()
             .ne(checked.dependencies.artwork())
         {
-            return Err(Diagnostic::new("stale", "assets changed during save"));
+            return Err(Diagnostic::new("stale", "assets changed during check"));
         }
-        live.commit(Work::default())?;
+        if let Some(edit) = self.edit.take() {
+            live.unchanged()?;
+            guard.confirm(&live.root).map_err(|mut e| {
+                e.detail.push_str(". Refresh Assets.");
+                e
+            })?;
+            live.apply(edit)?;
+        } else {
+            live.commit(Work::default())?;
+        }
         live.dependencies = checked.dependencies;
         Ok(true)
     }
@@ -708,10 +863,7 @@ impl Work<'_> {
 }
 
 impl super::Prepared {
-    fn visit<T>(
-        &self,
-        visit: impl FnOnce(crate::cartridge::MeshAsset<'_>) -> Result<T, String>,
-    ) -> Result<T, Diagnostic> {
+    fn asset(&self) -> Result<crate::cartridge::MeshAsset<'_>, Diagnostic> {
         let model = (!self.directory.is_empty())
             .then(|| super::model::Model::read(&mut self.directory.as_slice()))
             .transpose()?;
@@ -734,7 +886,7 @@ impl super::Prepared {
         if let Some(rig) = model.and_then(|m| m.rig) {
             rig.check_geometry(|i| parts[i].has_weights())?;
         }
-        visit(crate::cartridge::MeshAsset::new(parts, model)).map_err(Diagnostic::from)
+        Ok(crate::cartridge::MeshAsset::new(parts, model))
     }
 }
 
@@ -852,7 +1004,8 @@ impl Buffer {
 
     // Each list, edit and undo reopens the declared regular files. Reuse
     // validation only while they still have the same local file versions.
-    fn catalog(&mut self, work: Work, saving: bool) -> Result<(), Diagnostic> {
+    // Only the interactive editor can yield (false) when a file needs reading.
+    fn catalog(&mut self, work: Work, mut check: Check) -> Result<bool, Diagnostic> {
         check_root(&self.root)?;
         let mut current = BTreeMap::new();
         let mut audio_changed = false;
@@ -876,19 +1029,29 @@ impl Buffer {
             }
             work.reserve(1)?;
             let name = source_name(relative)?;
-            let state = source_version(&self.root, &name).map_err(|e| match audio {
+            let observed = observe_file(&self.root, &name, true).map_err(|e| match audio {
                 Some((section, id)) => Diagnostic::at(section, id, &name, &e.detail),
                 None => e,
             })?;
+            let state = match &observed {
+                Observation::Version(v) => Some(v.clone()),
+                Observation::Unversioned(..) => None,
+            };
+            if let Check::Deferred(guard) = &mut check {
+                guard.0.push((name.clone(), observed));
+            }
             let changed =
                 state.is_none() || Some(&state) != self.dependencies.versions.get(relative);
+            if changed && matches!(check, Check::VersionsOnly) {
+                return Ok(false);
+            }
             current.insert(relative.to_owned(), state);
             if audio.is_some() {
                 // If the recording did change, revalidate the catalog once.
                 if changed && !audio_changed {
                     audio_changed = self.verify_dependency(relative, &name, work).is_err();
                 }
-            } else if saving || changed {
+            } else if matches!(check, Check::Save) || changed {
                 self.verify_dependency(relative, &name, work)?;
             }
         }
@@ -902,7 +1065,7 @@ impl Buffer {
             self.dependencies.headers = inputs.headers;
         }
         self.dependencies.versions = current;
-        Ok(())
+        Ok(true)
     }
 
     fn verify_dependency(&self, path: &Path, name: &str, work: Work) -> Result<(), Diagnostic> {
@@ -950,7 +1113,7 @@ impl Buffer {
         Ok(())
     }
 
-    fn validate(&mut self, source: &str, work: Work, saving: bool) -> Result<(), Diagnostic> {
+    fn validate_source(&self, source: &str) -> Result<(), Diagnostic> {
         let candidate = encode_manifest(source)?;
         let base = &self.declarations;
         // Edits can bind declared assets and use the existing field and generator schemas.
@@ -968,7 +1131,12 @@ impl Buffer {
         {
             return Err(Diagnostic::new("scope", "changed project declarations"));
         }
-        self.catalog(work, saving)?;
+        Ok(())
+    }
+
+    fn validate(&mut self, source: &str, work: Work, saving: bool) -> Result<(), Diagnostic> {
+        self.validate_source(source)?;
+        self.catalog(work, if saving { Check::Save } else { Check::Edit })?;
         self.unchanged()
     }
 
@@ -1010,21 +1178,25 @@ impl Buffer {
         }
     }
 
+    // Only Workshop accepts a pending (false) reply. Nothing moves the live
+    // history cursor until the worker has returned and the caller is current.
     fn change(
         &mut self,
         op: &str,
         revision_read: &Value,
         candidate: &Value,
         work: Work,
-    ) -> Result<(), Diagnostic> {
+        lease: &Rc<Lease>,
+    ) -> Result<bool, Diagnostic> {
         if !matches!(revision_read, Value::String(s) if *s == self.revision.as_str()) {
             return Err(Diagnostic::new("stale", "read the current revision"));
         }
-        let current = self.versions[self.cursor].clone();
-        match op {
+        let edit = match op {
             "save" => {
+                let current = self.versions[self.cursor].clone();
                 self.validate(&current, work, true)?;
                 self.commit(work)?;
+                return Ok(true);
             }
             "edit" => {
                 let Value::String(s) = candidate else {
@@ -1034,8 +1206,35 @@ impl Buffer {
                     return Err(Diagnostic::new("limit", "candidate exceeds host allowance"));
                 }
                 let source = s.to_str().map_err(|_| "expected UTF-8 text")?;
-                self.validate(&source, work, false)?;
-                if *source == *current {
+                self.validate_source(&source)?;
+                Edit::Text(Arc::from(&*source))
+            }
+            "undo" | "redo" => {
+                let i = self
+                    .history_target(op)
+                    .ok_or_else(|| Diagnostic::new("history_empty", "no such version"))?;
+                self.validate_source(&self.versions[i])?;
+                Edit::History(i)
+            }
+            _ => unreachable!(),
+        };
+        if let Some(slot) = &lease.deferred {
+            if !self.catalog(work, Check::VersionsOnly)? {
+                slot.set(Some(Save::start(lease, self.clone(), Some(edit))?));
+                return Ok(false);
+            }
+        } else {
+            self.catalog(work, Check::Edit)?;
+        }
+        self.unchanged()?;
+        self.apply(edit)?;
+        Ok(true)
+    }
+
+    fn apply(&mut self, edit: Edit) -> Result<(), Diagnostic> {
+        match edit {
+            Edit::Text(source) => {
+                if source == self.versions[self.cursor] {
                     return Ok(());
                 }
                 // Plan eviction before discarding even the redo branch. The cursor
@@ -1058,19 +1257,14 @@ impl Buffer {
                 let next = revision()?;
                 self.versions.truncate(self.cursor + 1);
                 self.versions.drain(..self.cursor + 1 - keep);
-                self.versions.push_back(Arc::from(&*source));
+                self.versions.push_back(source);
                 self.cursor = keep;
                 self.revision = next;
             }
-            "undo" | "redo" => {
-                let i = self
-                    .history_target(op)
-                    .ok_or_else(|| Diagnostic::new("history_empty", "no such version"))?;
-                self.validate(&self.versions[i].clone(), work, false)?;
+            Edit::History(i) => {
                 self.revision = revision()?;
                 self.cursor = i;
             }
-            _ => unreachable!(),
         }
         Ok(())
     }
@@ -1230,7 +1424,7 @@ impl Project {
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Self, Diagnostic> {
         let document = Buffer::load(root, sources, history_bytes, cancel, |mesh| {
-            mesh.visit(|_| Ok(()))
+            mesh.asset().map(drop)
         })?;
         Ok(Self(Rc::new(RefCell::new(document))))
     }
@@ -1243,7 +1437,7 @@ impl Project {
             b.sources,
             b.limits.history_bytes,
             None,
-            |mesh| mesh.visit(|_| Ok(())),
+            |mesh| mesh.asset().map(drop),
         )?;
         Ok(())
     }
@@ -1316,24 +1510,41 @@ impl Project {
         self.bind(Self::editor()?, access)
     }
 
+    /// Workshop handles a pending edit in its existing Save slot. Normal
+    /// grants, including scripts, always complete their calls synchronously.
+    pub fn workshop(&self) -> mlua::Result<(HostVm, Grant)> {
+        self.bind_editor(Self::editor()?, Access::EditAndSave, true)
+    }
+
     fn bind(&self, vm: HostVm, access: Access) -> mlua::Result<(HostVm, Grant)> {
-        let grant = Grant {
-            access: Rc::new(access),
+        self.bind_editor(vm, access, false)
+    }
+
+    fn bind_editor(
+        &self,
+        vm: HostVm,
+        access: Access,
+        interactive: bool,
+    ) -> mlua::Result<(HostVm, Grant)> {
+        let grant = Rc::new(Lease {
+            access,
             project: Rc::downgrade(&self.0),
-        };
+            deferred: interactive.then(Cell::default),
+        });
         vm.run(|lua| {
             let api = lua.create_table()?;
             for op in ["list", "read", "edit", "undo", "redo", "save"] {
-                let project = grant.project.clone();
-                let lease = Rc::downgrade(&grant.access);
+                let lease = Rc::downgrade(&grant);
                 let call = lua.create_function(
                     move |lua, (name, rev, candidate): (Value, Value, Value)| {
-                        let (Some(project), Some(access)) = (project.upgrade(), lease.upgrade())
-                        else {
+                        let Some(lease) = lease.upgrade() else {
                             return refused(lua, Diagnostic::new("expired", "grant expired"));
                         };
-                        if (!matches!(op, "list" | "read") && *access == Access::Read)
-                            || (op == "save" && *access != Access::EditAndSave)
+                        let Some(project) = lease.project.upgrade() else {
+                            return refused(lua, Diagnostic::new("expired", "grant expired"));
+                        };
+                        if (!matches!(op, "list" | "read") && lease.access == Access::Read)
+                            || (op == "save" && lease.access != Access::EditAndSave)
                         {
                             return refused(
                                 lua,
@@ -1379,13 +1590,15 @@ impl Project {
                                 meter: Some((&meter, reply)),
                                 cancel: None,
                             };
-                            let check = if op == "list" {
-                                b.catalog(work, false)
+                            let result = if op == "list" {
+                                b.catalog(work, Check::Edit)
                             } else {
-                                b.change(op, &rev, &candidate, work)
+                                b.change(op, &rev, &candidate, work, &lease)
                             };
-                            if let Err(e) = check {
-                                return refused(lua, e);
+                            match result {
+                                Err(e) => return refused(lua, e),
+                                Ok(false) => return Ok((Value::Boolean(false), None)),
+                                Ok(true) => (),
                             }
                         }
                         let result = match op {
@@ -1423,6 +1636,6 @@ impl Project {
             api.set_readonly(true);
             lua.globals().set("project", api)
         })?;
-        Ok((vm, grant))
+        Ok((vm, Grant(grant)))
     }
 }

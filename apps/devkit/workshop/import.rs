@@ -5,13 +5,17 @@ use crate::devkit::{DIAGNOSTIC, IMPORT_TIMEOUT as TIMEOUT};
 use ax_core::cartridge::{
     MAX_PACKAGED_BYTES, Preview,
     budget::{OwnedReservation, Package, Packages},
-    export::{SourceLimits, document::Inputs},
+    export::{
+        SourceLimits,
+        document::{Inputs, RefreshCheck},
+    },
 };
 use ax_core::game::limit_worker;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 #[cfg(test)]
 use std::time::Duration;
+#[expect(dead_code, reason = "Core also uses the synchronous replace wrapper")]
 #[path = "../../../src/cartridge/export/publication.rs"]
 mod publication;
 use std::{
@@ -19,11 +23,13 @@ use std::{
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
+    pin::Pin,
     process::{Child, Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    task::{Context, Poll, Waker},
     thread::JoinHandle,
     time::Instant,
 };
@@ -167,6 +173,12 @@ struct Staged {
     preview: Preview,
 }
 
+struct Checked {
+    ledger: Ledger,
+    sources: RefreshCheck,
+    pending: Option<publication::Pending>,
+}
+
 impl Staged {
     fn read(
         dir: &Path,
@@ -215,26 +227,66 @@ impl Staged {
             .map_err(|_| "Not enough space to verify import. Close the preview and retry.".into())
     }
 
-    fn upload<T>(
-        &mut self,
-        assets: &mut Vec<T>,
-        place: impl FnOnce(ax_core::cartridge::MeshAsset<'_>) -> std::result::Result<T, String>,
-    ) -> Result<bool> {
-        let Some(mesh) = self.preview.next_asset() else {
-            if assets.len() != self.ledger.sizes.len() {
-                return Err("Incomplete mesh report".into());
+    async fn upload<T>(
+        mut self: Box<Self>,
+        mut place: impl AsyncFnMut(ax_core::cartridge::MeshAsset<'_>) -> std::result::Result<T, String>,
+    ) -> Result<(Box<Self>, Vec<T>)> {
+        let mut assets = Vec::new();
+        while let Some(mesh) = self.preview.next_asset() {
+            if !self.ledger.sizes.contains_key(mesh.id) {
+                return Err("Mesh report changed. Refresh again.".into());
             }
-            return Ok(true);
-        };
-        if !self.ledger.sizes.contains_key(mesh.id) {
-            return Err("Mesh report changed. Refresh again.".into());
+            assets.push(place(mesh).await?);
+            // Keep one placement per turn, including a fresh turn for
+            // final source verification after the last placement.
+            crate::surface::next_turn().await;
         }
-        assets.push(place(mesh)?);
-        Ok(false)
+        if assets.len() != self.ledger.sizes.len() {
+            return Err("Incomplete mesh report".into());
+        }
+        Ok((self, assets))
+    }
+
+    // The last upload has drained. Release the decoded preview here rather
+    // than during the swap, then check the sources after syncing any output.
+    fn finish(
+        self,
+        output: Option<&Path>,
+        root: &Path,
+        limits: SourceLimits,
+        stop: &AtomicBool,
+    ) -> std::result::Result<Checked, String> {
+        drop(self.preview);
+        if stop.load(Ordering::Relaxed) {
+            return Err("Import cancelled.".into());
+        }
+        let pending = output
+            .map(|path| publication::Pending::write(path, &self.package))
+            .transpose()?;
+        drop(self.package);
+        let sources = self
+            .ledger
+            .inputs
+            .recheck_refresh_until(root, limits, Some(stop))
+            .map_err(|e| format!("{e}. Refresh again."))?;
+        Ok(Checked {
+            ledger: self.ledger,
+            sources,
+            pending,
+        })
     }
 }
 
-enum Stage<T> {
+// Device resources stay on the event loop. Keep the worker's reservations
+// with this candidate until the final check is joined, even on Stop.
+struct Charges {
+    _read: OwnedReservation,
+    _resident: OwnedReservation,
+}
+
+type Upload<'a, T> = Pin<Box<dyn Future<Output = Result<(Box<Staged>, Vec<T>)>> + 'a>>;
+
+enum Stage<'a, T> {
     Launching(JoinHandle<std::io::Result<Child>>),
     Building(Child),
     Checking {
@@ -242,15 +294,18 @@ enum Stage<T> {
         read: OwnedReservation,
     },
     Uploading {
-        staged: Box<Staged>,
+        task: Upload<'a, T>,
+        charges: Charges,
+    },
+    Finalizing {
+        task: JoinHandle<std::result::Result<Checked, String>>,
         assets: Vec<T>,
-        _read: OwnedReservation,
-        _resident: OwnedReservation,
+        _charges: Charges,
     },
 }
 
 pub(super) struct Import<'a, T = ()> {
-    stage: Option<Stage<T>>,
+    stage: Option<Stage<'a, T>>,
     stop: Arc<AtomicBool>,
     output: Option<Destination>,
     scratch: Scratch,
@@ -269,6 +324,10 @@ impl<T> Drop for Import<'_, T> {
             },
             Some(Stage::Building(child)) => child,
             Some(Stage::Checking { task, read: _read }) => {
+                let _ = task.join();
+                return;
+            }
+            Some(Stage::Finalizing { task, _charges, .. }) => {
                 let _ = task.join();
                 return;
             }
@@ -331,8 +390,11 @@ impl<'a, T> Import<'a, T> {
         &mut self,
         app: &App,
         budgets: &Budgets,
-        place: impl FnOnce(ax_core::cartridge::MeshAsset<'_>) -> std::result::Result<T, String>,
-    ) -> Result<Option<(Option<App>, Vec<T>)>> {
+        place: impl AsyncFnMut(ax_core::cartridge::MeshAsset<'_>) -> std::result::Result<T, String> + 'a,
+    ) -> Result<Option<(Option<App>, Vec<T>)>>
+    where
+        T: 'a,
+    {
         match self.stage.as_mut().expect("active import") {
             Stage::Launching(_) | Stage::Building(_) => {
                 if !self.ready()? {
@@ -361,17 +423,49 @@ impl<'a, T> Import<'a, T> {
                 let staged = task.join().map_err(|_| "Source check stopped.")??;
                 let resident = staged.preview.retain(budgets)?;
                 self.stage = Some(Stage::Uploading {
-                    staged,
-                    assets: Vec::new(),
-                    _read: read,
-                    _resident: resident,
+                    task: Box::pin(staged.upload(place)),
+                    charges: Charges {
+                        _read: read,
+                        _resident: resident,
+                    },
                 });
             }
-            Stage::Uploading { staged, assets, .. } => {
-                if staged.upload(assets, place)? {
-                    let app = app.adopt(self.output.as_ref(), &self.revision, staged)?;
-                    return Ok(Some((app, std::mem::take(assets))));
+            Stage::Uploading { task, .. } => {
+                let Poll::Ready(done) = task.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+                else {
+                    return Ok(None);
+                };
+                let (staged, assets) = done?;
+                let project = app.project.as_ref().ok_or("Project closed")?;
+                let (root, limits) = project.preview_sources().map_err(|e| e.detail)?;
+                let Some(Stage::Uploading { charges, .. }) = self.stage.take() else {
+                    unreachable!()
+                };
+                let output = self.output.as_ref().map(|dest| dest.path.clone());
+                let stop = self.stop.clone();
+                let task = std::thread::Builder::new()
+                    .spawn(move || staged.finish(output.as_deref(), &root, limits, &stop))?;
+                self.stage = Some(Stage::Finalizing {
+                    task,
+                    assets,
+                    _charges: charges,
+                });
+            }
+            Stage::Finalizing { task, .. } => {
+                if !task.is_finished() {
+                    return Ok(None);
                 }
+                let Some(Stage::Finalizing {
+                    task,
+                    assets,
+                    _charges,
+                }) = self.stage.take()
+                else {
+                    unreachable!()
+                };
+                let checked = task.join().map_err(|_| "Source check stopped.")??;
+                let app = app.adopt(self.output.as_ref(), &self.revision, checked)?;
+                return Ok(Some((app, assets)));
             }
         }
         Ok(None)
@@ -381,11 +475,16 @@ impl<'a, T> Import<'a, T> {
         matches!(self.stage, Some(Stage::Uploading { .. }))
     }
 
+    pub(super) fn finalizing(&self) -> bool {
+        matches!(self.stage, Some(Stage::Finalizing { .. }))
+    }
+
     fn cancelling(&self) -> bool {
         self.stop.store(true, Ordering::Relaxed);
         match &self.stage {
             Some(Stage::Launching(task)) => !task.is_finished(),
             Some(Stage::Checking { task, .. }) => !task.is_finished(),
+            Some(Stage::Finalizing { task, .. }) => !task.is_finished(),
             _ => false,
         }
     }
@@ -672,11 +771,11 @@ fn import_process() -> Result<()> {
 
     // Release Cancel on either side of publication. Service each request immediately.
     let mut app = app;
-    let mut slot = None;
-    let mut assets = Vec::new();
-    let geometry = |m: ax_core::cartridge::MeshAsset<'_>| {
+    let geometry = async |m: ax_core::cartridge::MeshAsset<'_>| {
         Ok(m.parts.iter().map(|p| p.geometry().len()).sum::<usize>())
     };
+    let mut slot = None;
+    let mut assets = Vec::new();
     app.click("assets")?;
     app.click("nextMesh")?;
     let size = [1152, 768];
@@ -721,7 +820,9 @@ fn import_process() -> Result<()> {
             assert_eq!(app.state.get::<String>("request")?, "cancelImport");
             app.request_import(&mut slot, &jobs, &kit, &root)?;
             while slot.is_some() {
-                app.poll_import(&mut slot, &mut assets, &budgets, |_| panic!("cancelled"))?;
+                app.poll_import(&mut slot, &mut assets, &budgets, async |_| {
+                    panic!("cancelled")
+                })?;
                 std::thread::sleep(Duration::from_millis(5));
             }
             assert_eq!(app.state.get::<String>("message")?, "Refresh cancelled.");
@@ -807,16 +908,29 @@ fn import_process() -> Result<()> {
     for case in [
         "live",
         "cancel",
+        "cancelBand",
         "cancelAfter",
+        "cancelReady",
         "partial",
         "destination",
+        "partialReady",
+        "destinationReady",
         "source",
         "sourceAfter",
+        "sourceReady",
+        "manifestReady",
         "truncated",
         "corrupt",
         "commit",
     ] {
         std::fs::write(&output, prior)?;
+        let saved_manifest = std::fs::read(&manifest)?;
+        if case == "manifestReady" {
+            // Restore the editor's original document after the worker has
+            // checked a different one. saved_current() alone would pass.
+            std::fs::write(&manifest, [saved_manifest.as_slice(), b" "].concat())?;
+        }
+        let placed = std::cell::Cell::new(0);
         let mut slot = start_export(&mut app)?;
         let job = slot.as_mut().unwrap();
         let dir = job.scratch.0.clone();
@@ -829,31 +943,62 @@ fn import_process() -> Result<()> {
         let src = root.join("main.luau");
         let saved = std::fs::read(&src)?;
         let staged = dir.join("preview.axrom");
-        if matches!(case, "cancelAfter" | "sourceAfter") {
-            let mut placed = 0;
-            while placed == 0 {
-                assert!(!app.poll_import(&mut slot, &mut assets, &budgets, |m| {
-                    placed += 1;
-                    geometry(m)
-                })?);
+        // Keep a writer open for the same-length edit. On Windows even an
+        // unchanged timestamp/USN then requires reading the actual bytes.
+        let writer = (case == "sourceAfter")
+            .then(|| std::fs::OpenOptions::new().write(true).open(&src))
+            .transpose()?;
+        if matches!(case, "cancelBand" | "cancelAfter" | "sourceAfter") {
+            while placed.get() == 0 {
+                assert!(
+                    !app.poll_import(&mut slot, &mut assets, &budgets, async |m| {
+                        placed.set(placed.get() + 1);
+                        if case == "cancelBand" {
+                            crate::surface::next_turn().await;
+                            panic!("resumed cancelled upload");
+                        }
+                        geometry(m).await
+                    })?
+                );
                 std::thread::sleep(Duration::from_millis(5));
             }
-            assert_eq!(placed, 1, "{case}: expected one placement");
+            assert_eq!(placed.get(), 1, "{case}: expected one placement");
             assert!(slot.is_some());
             assert_eq!(std::fs::read(&output)?, prior);
             assert_eq!(assets, [240, 384]);
         }
+        if case.ends_with("Ready") {
+            // Suspend the window after the worker finishes. It can stage,
+            // but it cannot swap the preview or publish the ROM itself.
+            while !slot.as_ref().unwrap().finalizing() {
+                assert!(!app.poll_import(&mut slot, &mut assets, &budgets, geometry)?);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let Some(Stage::Finalizing { task, .. }) = &slot.as_ref().unwrap().stage else {
+                unreachable!()
+            };
+            while !task.is_finished() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(std::fs::read(&partial)?, std::fs::read(&staged)?);
+            assert_eq!(std::fs::read(&output)?, prior);
+            assert!(budgets.usage(Pool::Resident).live > 0);
+            assert_eq!(assets, [240, 384]);
+        }
         app.dispatch("down", "", cancel, size)?;
         let expected = match case {
-            "live" | "cancel" | "cancelAfter" => {
+            "live" | "cancel" | "cancelBand" | "cancelAfter" | "cancelReady" => {
                 app.dispatch("up", "", cancel, size)?;
                 app.request_import(&mut slot, &jobs, &kit, &scratch.0)?;
                 while slot.is_some() {
-                    app.poll_import(&mut slot, &mut assets, &budgets, |_| panic!("cancelled"))?;
+                    app.poll_import(&mut slot, &mut assets, &budgets, async |_| {
+                        panic!("cancelled")
+                    })?;
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 assert_eq!(app.state.get::<String>("message")?, "Export cancelled.");
                 assert_eq!(std::fs::read(&output)?, prior);
+                assert!(!partial.try_exists()?);
                 assert_eq!(assets, [240, 384]);
                 released(&dir)?;
                 continue;
@@ -862,18 +1007,32 @@ fn import_process() -> Result<()> {
                 std::fs::write(&partial, b"other")?;
                 "cannot create staging file"
             }
-            "destination" => {
+            "destination" | "destinationReady" => {
                 std::fs::write(&output, b"different")?;
                 "Output changed"
+            }
+            "partialReady" => {
+                let mut bytes = std::fs::read(&partial)?;
+                bytes[0] ^= 1;
+                std::fs::write(&partial, bytes)?;
+                "Staged ROM changed"
+            }
+            "manifestReady" => {
+                std::fs::write(&manifest, saved_manifest)?;
+                "ax.toml changed"
             }
             "source" => {
                 std::fs::write(&src, [saved.as_slice(), b" "].concat())?;
                 "main.luau changed"
             }
-            "sourceAfter" => {
+            "sourceAfter" | "sourceReady" => {
                 let mut changed = saved.clone();
                 changed[0] ^= 1;
+                let modified = std::fs::metadata(&src)?.modified()?;
                 std::fs::write(&src, changed)?;
+                if let Some(file) = &writer {
+                    file.set_modified(modified)?;
+                }
                 "main.luau changed"
             }
             "truncated" => {
@@ -915,7 +1074,7 @@ fn import_process() -> Result<()> {
             std::fs::remove_file(&partial)?;
         }
         assert!(!partial.try_exists()?);
-        if matches!(case, "source" | "sourceAfter") {
+        if matches!(case, "source" | "sourceAfter" | "sourceReady") {
             std::fs::write(&src, &saved)?;
             assert_eq!(std::fs::read(&src)?, saved);
         }
@@ -1000,7 +1159,7 @@ impl App {
             .preview_sources()
             .map_err(|e| e.detail)?;
         let _read = Staged::reserve(budgets)?;
-        let mut staged = Staged::read(
+        let staged = Staged::read(
             dir,
             &root,
             limits,
@@ -1008,24 +1167,33 @@ impl App {
             &AtomicBool::new(false),
         )?;
         let _resident = staged.preview.retain(budgets)?;
-        let mut assets = Vec::new();
         let mut place = place;
-        while !staged.upload(&mut assets, &mut place)? {}
-        Ok((self.adopt(output, revision, &mut staged)?, assets))
+        let (staged, assets) =
+            pollster::block_on(Box::new(staged).upload(async |mesh| place(mesh)))?;
+        let checked = staged.finish(
+            output.map(|d| d.path.as_path()),
+            &root,
+            limits,
+            &AtomicBool::new(false),
+        )?;
+        Ok((self.adopt(output, revision, checked)?, assets))
     }
 
     fn adopt(
         &self,
         output: Option<&Destination>,
         revision: &str,
-        staged: &mut Staged,
+        Checked {
+            ledger,
+            pending,
+            sources,
+        }: Checked,
     ) -> Result<Option<App>> {
         let project = self.project.as_ref().ok_or("Project closed")?;
         if project.revision() != revision || self._lease.is_none() {
             return Err("Document changed. Refresh again.".into());
         }
-        let (root, limits) = project.preview_sources().map_err(|e| e.detail)?;
-        let ledger = &mut staged.ledger;
+        let (root, _) = project.preview_sources().map_err(|e| e.detail)?;
         if output.is_some() && self.state.get::<bool>("dirty")? {
             return Err("Save changes before export.".into());
         }
@@ -1066,38 +1234,28 @@ impl App {
             Some(next)
         };
         let target = replacement.as_ref().unwrap_or(self);
-        let data = target.stage_ledger(ledger)?;
-        let verify = || {
-            ledger
-                .inputs
-                .recheck_refresh(&root, limits)
-                .map_err(|e| format!("{e}. Refresh again."))
-        };
+        let data = target.stage_ledger(&ledger)?;
+        ledger
+            .inputs
+            .confirm_refresh(&root, sources)
+            .map_err(|e| format!("{}. Refresh again.", e.detail))?;
         if let Some(dest) = output {
             data.set(6, format!("{} bytes", ledger.total))?;
-            publication::replace(
-                &dest.path,
-                &staged.package,
-                dest.previous.is_some(),
-                |e| e,
-                || {
-                    verify()?;
-                    if Destination::snapshot(&dest.path).map_err(|e| e.to_string())?
-                        != dest.previous
-                    {
-                        return Err("Output changed. Choose the destination again.".into());
-                    }
-                    Ok(())
-                },
-            )?;
-        } else {
-            verify()?;
+            let pending = pending.ok_or("Missing staged output.")?;
+            // Both files may have changed while the window was inactive.
+            if Destination::snapshot(pending.path())? != Some(ledger.digest) {
+                return Err("Staged ROM changed. Retry export.".into());
+            }
+            if Destination::snapshot(&dest.path)? != dest.previous {
+                return Err("Output changed. Choose the destination again.".into());
+            }
+            pending.commit(&dest.path, dest.previous.is_some())?;
         }
         target.state.set("costs", data)?;
         target.state.set("importError", mlua::Nil)?;
         target.state.set("section", mlua::Nil)?;
         if replacement.is_none() {
-            project.refresh_artwork(std::mem::take(&mut ledger.inputs));
+            project.refresh_artwork(ledger.inputs);
         }
         Ok(replacement)
     }
@@ -1189,12 +1347,12 @@ impl App {
     }
     // Take the same slot as Cancel, on the event loop. A finished worker is
     // still cancellable until this point; no window or device owns its result.
-    pub(super) fn poll_import<T>(
+    pub(super) fn poll_import<'a, T: 'a>(
         &mut self,
-        slot: &mut Option<Import<'_, T>>,
+        slot: &mut Option<Import<'a, T>>,
         current: &mut Vec<T>,
         budgets: &Budgets,
-        place: impl FnMut(ax_core::cartridge::MeshAsset<'_>) -> std::result::Result<T, String>,
+        place: impl AsyncFnMut(ax_core::cartridge::MeshAsset<'_>) -> std::result::Result<T, String> + 'a,
     ) -> Result<bool> {
         let Some(job) = slot else { return Ok(false) };
         if job.stop.load(Ordering::Relaxed) {
