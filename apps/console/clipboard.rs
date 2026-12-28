@@ -1,6 +1,6 @@
 //! Plain-text clipboard for copy buttons and invite paste. Windows uses the
-//! Win32 clipboard; other desktops use arboard (X11 or Wayland). On X11 the
-//! copying process owns the selection, so one handle lives for the whole run.
+//! Win32 clipboard. Linux uses arboard over X11, where the copying process
+//! owns the selection, so one handle lives for the whole run.
 
 /// Put `text` on the clipboard. `Err` means busy or unavailable; retry.
 pub(crate) fn set(text: &str) -> Result<(), ()> {

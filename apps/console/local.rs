@@ -12,20 +12,10 @@ pub(crate) use bindings::{Control, Profile, Target};
 pub(crate) use layout::Layout;
 use layout::{RIGHT, Snapshot};
 pub(crate) use pads::ButtonCapture;
-use pads::{Apartment, Pad};
+use pads::Pad;
 use std::{cell::Cell, collections::VecDeque, path::Path, rc::Rc};
 #[cfg(not(windows))]
 mod held;
-#[cfg(not(windows))]
-pub(crate) mod wgi;
-/// The gamepad reading types, shared by tests on every host.
-#[cfg(test)]
-pub(crate) mod gamepad_input {
-    #[cfg(not(windows))]
-    pub(crate) use super::wgi::{GamepadButtons, GamepadReading};
-    #[cfg(windows)]
-    pub(crate) use windows::Gaming::Input::{GamepadButtons, GamepadReading};
-}
 #[cfg(not(windows))]
 pub(crate) use held::VK_LCONTROL;
 #[cfg(not(windows))]
@@ -108,7 +98,6 @@ pub struct Seats<Id = DeviceId> {
     layout: Layout,
     previous: VecDeque<PreviousLayout>,
     pads: Vec<Pad>,
-    apartment: Option<Apartment>,
     start_on_focus: bool,
     join_pads: bool,
     ready: bool,
@@ -230,6 +219,8 @@ impl<Id: Copy + Eq> Seats<Id> {
         controls: Controls<'_>,
         start_on_focus: bool,
     ) -> Result<Self> {
+        // Let the controller service find devices before the window asks.
+        pads::open();
         let mut seats = Self::configured(cart, players.len(), 0, &controls.profile)?;
         seats.assign(players, controls.order);
         seats.start_on_focus = start_on_focus;
@@ -273,7 +264,6 @@ impl<Id: Copy + Eq> Seats<Id> {
             samplers,
             players: (0..slots).collect(),
             pads: (0..slots).map(|_| Pad::default()).collect(),
-            apartment: None,
             start_on_focus: false,
             join_pads: false,
             ready: false,

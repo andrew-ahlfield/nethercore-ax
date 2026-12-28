@@ -881,9 +881,9 @@ pub(super) fn execute<'a>(
     };
     #[cfg(desktop)]
     let mut events = show
-        .then(winit::event_loop::EventLoop::new)
+        .then(crate::desktop::event_loop)
         .transpose()
-        .map_err(|_| presentation::unsupported("event_loop"))?;
+        .map_err(presentation::unsupported)?;
     play(
         run,
         budgets,

@@ -289,15 +289,13 @@ struct Grab {
     clip: Option<[i32; 4]>,
 }
 
-// Linux: X11 confines the pointer to the window and Wayland locks it. Game
-// motion comes from raw device deltas, so a pinned cursor still steers.
+// X11 confines the pointer to the window. Game motion comes from raw device
+// deltas, so a pinned cursor still steers.
 #[cfg(not(windows))]
 impl Grab {
     fn apply(&mut self, mode: MouseMode) -> bool {
         let window = &self.window;
-        if window.set_cursor_grab(CursorGrabMode::Confined).is_err()
-            && window.set_cursor_grab(CursorGrabMode::Locked).is_err()
-        {
+        if window.set_cursor_grab(CursorGrabMode::Confined).is_err() {
             return false;
         }
         window.set_cursor_visible(mode != MouseMode::Captured);
