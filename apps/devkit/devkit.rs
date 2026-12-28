@@ -21,6 +21,20 @@ pub(crate) use launch::INPUT_BYTES;
 pub(crate) const DIAGNOSTIC: usize = 2048;
 pub(crate) const IMPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+// Like Workshop's importer these headless commands exit after one job.
+// Keep the OS guard alive through compilation and atomic publication.
+pub(crate) fn authoring<T, E: From<&'static str>>(
+    run: impl FnOnce(usize) -> Result<T, E>,
+) -> Result<T, E> {
+    let memory = cartridge::export::import_memory()
+        .filter(|&n| n > 0)
+        .ok_or("Cannot measure available memory.")?;
+    let Some(_worker) = ax_core::game::limit_worker(IMPORT_TIMEOUT.as_secs(), memory) else {
+        return Err("Cannot bound the authoring process. Check host resources and retry.".into());
+    };
+    run(memory)
+}
+
 pub struct Scratch(pub PathBuf);
 impl Scratch {
     pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
@@ -156,20 +170,23 @@ pub fn preview_mesh(
     index: usize,
     visit: impl FnOnce(&cartridge::MeshAsset<'_>),
 ) -> Result<(), Error> {
-    let mut input = open_rom(path)?;
-    let budgets = cartridge::budget::Budgets::new(32 << 20);
-    let mut slot = cartridge::budget::CartridgeSlot::new(&budgets);
-    slot.read_rom(&mut input, None).map_err(Error::Inspect)?;
-    if input.1.finalize()[..] != digest[..] {
+    let mut file = open_rom(path)?.0;
+    let size = file.metadata().map_err(Error::Open)?.len();
+    if size > cartridge::MAX_PACKAGED_BYTES as u64 {
         return Err(changed_rom());
     }
-    let mesh = slot
-        .installed()
-        .unwrap()
-        .assets()
-        .nth(index)
-        .ok_or_else(changed_rom)?;
-    visit(&mesh);
+    let package = cartridge::budget::Packages::default()
+        .read(&mut file, size as usize)
+        .map_err(Error::Open)?
+        .ok_or_else(|| Error::Stage("Not enough space to preview this ROM.".into()))?;
+    if package.digest() != *digest || file.read(&mut [0]).map_err(Error::Open)? != 0 {
+        return Err(changed_rom());
+    }
+    let mut preview = cartridge::Preview::read(&package, 32 << 20).map_err(Error::Inspect)?;
+    for _ in 0..index {
+        preview.next_asset().ok_or_else(changed_rom)?;
+    }
+    visit(&preview.next_asset().ok_or_else(changed_rom)?);
     Ok(())
 }
 

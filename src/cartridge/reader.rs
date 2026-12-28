@@ -206,7 +206,7 @@ pub struct Artwork {
     sky_pixels: Vec<u8>,
     atlases: Vec<u8>,
     atlas_count: usize,
-    _graphics: Option<[super::budget::OwnedReservation; 2]>,
+    graphics: super::budget::OwnedReservation,
     _resident: super::budget::OwnedReservation,
 }
 
@@ -452,10 +452,14 @@ impl Artwork {
             + self.atlases.capacity()
             + self.sky_pixels.capacity()
             + rigs
-            + self
-                .materials
-                .as_ref()
-                .map_or(0, |m| m.data.bytes.capacity())
+            + self.materials.as_ref().map_or(0, |m| {
+                m.data.bytes.capacity()
+                    + if m.generated.is_some() {
+                        m.plan.generated_upload
+                    } else {
+                        0
+                    }
+            })
     }
 
     /// A new device needs fresh media from the same verified cartridge.
@@ -644,8 +648,8 @@ fn asset<'a>(
     asset
 }
 
-/// One isolated Workshop admission. Transfer only the reader's owned
-/// bind-pose data to the window. There is no running Game or shared VM.
+/// Transfer only the source meshes in bind pose to Workshop. Refresh and
+/// Export inspect the packaged declarations without running Game or Texture.
 pub struct Preview {
     first: mesh::Entry,
     rest: Vec<mesh::Entry>,
@@ -661,7 +665,11 @@ impl Preview {
     pub fn read(input: &super::budget::Package, temporary_bytes: usize) -> Result<Self, RomError> {
         let budgets = Budgets::new(temporary_bytes);
         let mut slot = CartridgeSlot::new(&budgets);
-        slot.install(|_| Ok((&input[..], None)), None)?;
+        slot.admit(
+            |_| Ok((&input[..], None)),
+            None,
+            Some(&mut serde_json::Value::Null),
+        )?;
         let art = slot.take().expect("just installed").art;
         // With tight scratch a rig is still inline. Release that alias
         // before taking the original allocation. Never copy the mesh bank.
@@ -868,7 +876,8 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
         Some((rom.audio, rom.art))
     }
 
-    /// Read from the beginning of a complete stream. Omit the session for inspection.
+    /// Prepare a complete cartridge for play, including load-time materials.
+    /// The launcher may select the session later. Use inspect_mesh for a report.
     pub fn read_rom(
         &mut self,
         input: impl Read,
@@ -877,7 +886,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
         self.read_input(input, session, None)
     }
 
-    // Only the declaration inspector owns a private, non-playable slot.
+    // Inspection and Workshop previews use private slots that cannot reach Game.
     fn read_input(
         &mut self,
         input: impl Read,
@@ -1389,6 +1398,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     }
                 }
             }
+            let inspecting = inspection.is_some();
             let materials = if materials.is_empty() {
                 None
             } else {
@@ -1407,17 +1417,23 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     })
                     .map_err(|why| invalid(material_at, why))?;
                 if let Some(payload) = plan.recipes(&bytes) {
-                    let report = inspection.ok_or_else(|| invalid(material_at,
-                        "this Console cannot play load-time texture recipes yet. Bake the materials first"))?;
-                    *report = inspect::recipes(payload, material_at)?;
+                    if let Some(report) = inspection {
+                        *report = inspect::recipes(payload, material_at)?;
+                    } else {
+                        // The generator reserves its own output and passes
+                        // that charge on to the uploaded artwork.
+                        material_upload -= plan.generated_upload;
+                    }
                 }
                 Some(bindings::Materials {
                     stored: materials.len(),
                     data: AssetBytes { bytes, _resident },
                     plan,
+                    generated: None,
                 })
             };
-            let graphics = [base_upload, graphics(material_upload)?];
+            let mut graphics_charge = base_upload;
+            graphics_charge.absorb(graphics(material_upload)?);
             let copy = |bytes: &[u8]| {
                 let mut owned = Vec::new();
                 owned
@@ -1522,7 +1538,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     sky_pixels,
                     atlases,
                     atlas_count,
-                    _graphics: Some(graphics),
+                    graphics: graphics_charge,
                     _resident: art_charge,
                 },
             };
@@ -1538,9 +1554,17 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 super::shader::check_ids(shaders.data(), names)
                     .map_err(|e| RomError(shader_at, e.into(), "re-export shaders", Cause::Rom))?;
             }
+            // Mesh names and admission scratch need not compete with the
+            // Texture VM for the same temporary pool.
+            drop(ids);
+            drop(_directory);
+            drop(_scratch);
             drop(_decoder);
             drop(package);
             drop(staging);
+            if !inspecting && let Some(m) = &mut rom.art.materials {
+                m.prepare(budgets, &mut rom.art.graphics, material_at)?;
+            }
             rom.art.detach_rigs(budgets)?;
             rom.art.animations = Animations::prepare(&rom.art, budgets)?;
             Ok(rom)

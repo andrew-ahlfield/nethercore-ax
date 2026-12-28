@@ -1,7 +1,8 @@
 use super::*;
 use crate::cartridge::{
-    budget::{Budgets, CartridgeSlot},
-    export::{Build, bake, build, build_selected, encode_manifest},
+    Preview,
+    budget::{Budgets, CartridgeSlot, Packages, Pool},
+    export::{Build, bake, build, build_document, encode_manifest, validate},
     generation, inspect_mesh,
 };
 use std::fs;
@@ -64,8 +65,7 @@ end"#,
 
     let limits = SourceLimits::from(usize::MAX).bounded();
     let pools = Budgets::new(32 << 20);
-    // Explicit preview supplies known pixels. Ordinary export cannot assume
-    // that they have been qualified on the supported builds.
+    // Explicit bakes below keep the offline budget, independent of launch.
     let mut host = generation::Load::new(
         &pools,
         generation::Limits {
@@ -77,29 +77,22 @@ end"#,
         Default::default(),
     );
     let mut catalog = encode_manifest(&config).unwrap().materials;
-    let selected = catalog.select(root, &config, limits)?;
-    let mut evidence = BTreeMap::new();
-    for (name, candidate) in selected.calls {
-        let preview = bake::prepare(root, &name, limits)
-            .unwrap()
-            .generate(&mut host)
-            .unwrap();
-        let layers = preview.layers(0).unwrap();
-        let outputs = layers
-            .iter()
-            .map(|l| Sha256::digest(&l.bytes).into())
-            .collect();
-        let identity = candidate.identity();
-        evidence.insert(name, Evidence { identity, outputs });
-    }
     let issue = build(root).err().unwrap();
-    assert!(issue.contains("No verified material output"));
-    let packed = catalog.verified(root, &config, limits, &evidence)?;
+    assert!(issue.contains("No verified material output") && issue.contains("qualify"));
+    assert_eq!(qualify(root, limits)?.jobs, 2);
+    assert!(
+        validate(root, None, false)
+            .project
+            .unwrap()
+            .issues
+            .is_empty()
+    );
+    let packed = catalog.verified(root, &config, limits)?;
     check_parameters(&packed.bytes);
     let mut linked = Vec::new();
-    check_recipes(&packed.bytes, |text| {
+    check_recipes(&packed.bytes, false, |text| {
         linked.push(text.to_owned());
-        Ok(0)
+        Ok((vec![], vec![]))
     })?;
     assert_eq!(linked.len(), 2);
     for (id, text) in ["checker", "team"].into_iter().zip(linked) {
@@ -107,7 +100,7 @@ end"#,
         assert_eq!(original.0, text);
     }
 
-    let package = |doc: &str| build_selected(root, limits, doc, &evidence);
+    let package = |doc: &str| build_document(root, limits, doc);
     let cart = package(&config)?;
     let same = config.replace("seed = 7", "seed = 7\nparams = { tint = 0, invert = true }");
     assert_eq!(cart.bytes(), package(&same)?.bytes());
@@ -125,15 +118,24 @@ end"#,
         Ok(())
     };
     bake_one("stripes")?;
-    let both = package(&fs::read_to_string(&path)?)?;
+    assert!(build(root).err().unwrap().contains("stale"));
+    assert_eq!(qualify(root, limits)?.jobs, 1);
+    let both = build(root)?;
     let block = &inspect_mesh(both.bytes(), |_| panic!("partial material preview")).unwrap()["material_block"];
     assert_eq!(block["generation"]["module_count"], 4);
     assert_eq!(block["outputs"]["stripes"]["rgba8_bytes"], 64);
     bake_one("scale")?;
     let baked = build(root)?;
+    assert_eq!(qualify(root, limits)?.jobs, 0);
+    assert_eq!(baked.report().generated_bytes, 0);
+    fs::write(&path, &config)?;
+    qualify(root, limits)?;
     let helper = root.join("rgba8.luau");
     fs::write(&helper, fs::read_to_string(&helper)? + "\n-- revised")?;
-    assert!(package(&config).err().unwrap().contains("stale"));
+    // This module is a transitive import of checker through grid.
+    assert!(build(root).err().unwrap().contains("stale"));
+    qualify(root, limits)?;
+    assert_ne!(cart.bytes(), build(root)?.bytes());
     drop(project);
 
     let mut player = CartridgeSlot::new(&pools);
@@ -168,7 +170,7 @@ end"#,
         report["compatibility"]
             .as_str()
             .unwrap()
-            .contains("inspection only")
+            .contains("Open in Console")
     );
     let generation = &block["generation"];
     assert_eq!(generation["module_count"], 5);
@@ -195,12 +197,53 @@ end"#,
     assert_eq!(cart.report().final_bytes, cart.bytes().len());
     assert_eq!(block["decoded"], cart.report().material_bytes);
     assert_eq!(block["stored"], cart.report().material_stored);
-    assert_eq!(report["resident"], cart.report().resident_bytes());
+    // Inspection reads only the declarations. The export plan includes
+    // the batch an actual installation must keep alongside those bytes.
+    let prepared = generation::resident_bytes(3 * 4 * 4 * 4, 3, 2).unwrap();
+    assert_eq!(cart.report().generated_bytes, prepared);
+    assert_eq!(
+        report["resident"],
+        cart.report().resident_bytes() - prepared
+    );
     assert_eq!(report["planned_gpu"], cart.report().planned_graphics());
-    let before = rom.source().as_ptr();
-    let err = player.read_rom(cart.bytes(), None).err().unwrap();
-    assert!(err.to_string().contains("Bake"));
-    assert_eq!(player.installed().unwrap().source().as_ptr(), before);
+    // Move only the cartridges. The regular Player must recover the same
+    // images whether all, some or none of the finishes were baked.
+    let finishes = |rom: &crate::cartridge::Rom| {
+        rom.draw_meshes()
+            .filter_map(|(part, mesh, opaque)| {
+                mesh.images
+                    .map(|i| (part, opaque, i.size, i.layers, i.pixels.to_vec()))
+            })
+            .collect::<Vec<_>>()
+    };
+    let rom_upload = rom.upload_bytes();
+    let reference = finishes(rom);
+    assert!(!reference.is_empty());
+    for (next, generated) in [(&both, 128), (&cart, 192)] {
+        player.read_rom(next.bytes(), None)?;
+        let admitted = player.installed().unwrap();
+        assert_eq!(finishes(admitted), reference);
+        assert_eq!(pools.usage(Pool::Temporary).live, 0);
+        assert_eq!(
+            pools.usage(Pool::PlannedGraphics).live,
+            next.report().planned_graphics()
+        );
+        assert_eq!(
+            admitted.upload_bytes(),
+            rom_upload + next.report().material_bytes - baked.report().material_bytes + generated
+        );
+    }
+    let (audio, mut artwork) = player.take_media().unwrap();
+    artwork.finish_upload();
+    assert_eq!(artwork.upload_bytes(), 0);
+    assert_eq!(
+        pools.usage(Pool::PlannedGraphics).live,
+        cart.report().planned_graphics()
+    );
+    drop((audio, artwork, player));
+    for pool in [Pool::Resident, Pool::PlannedGraphics, Pool::Temporary] {
+        assert_eq!(pools.usage(pool).live, 0);
+    }
     Ok(())
 }
 
@@ -247,43 +290,142 @@ layers = {{ base = "rgba8" }}
     }
     let limits = SourceLimits::from(usize::MAX).bounded();
     let mut catalog = encode_manifest(&config).unwrap().materials;
-    let proofs = |catalog: &Catalog| -> Result<BTreeMap<_, _>, String> {
-        let selected = catalog.select(project, &config, limits)?;
-        let mut map = BTreeMap::new();
-        for (id, job) in selected.calls {
-            let outputs = vec![Sha256::digest([255; 4]).into()];
-            let identity = job.identity();
-            map.insert(id, Evidence { identity, outputs });
-        }
-        Ok(map)
-    };
+    fs::write(project.join("ax.toml"), &config)?;
     fs::write(project.join("ink.luau"), &WHITE[49..125])?;
-    let mut white = proofs(&catalog)?;
-    let packed = catalog.verified(project, &config, limits, &white)?;
+    let measured = qualify(project, limits)?;
+    assert_eq!(measured.jobs, 1);
+    let packed = catalog.verified(project, &config, limits)?;
     assert_eq!(packed.indices["x"], 0);
     assert_eq!(packed.indices["y"], 0);
     assert_eq!(packed.bytes, WHITE);
     assert_eq!(Directory::read(WHITE)?.upload()?, 4);
-    white.get_mut("y").unwrap().outputs[0][0] ^= 1;
-    let err = catalog
-        .verified(project, &config, limits, &white)
-        .err()
-        .unwrap();
-    assert!(err.contains("different outputs"));
+    let game = build(project)?;
+    // Both materials share one launch job. Check the compiler's exact fit
+    // against a real Player install without the stream acquisition buffer.
+    {
+        let reply = game::prepare_recipes(WHITE).unwrap();
+        let (bytes, body) = reply.split_first_chunk().unwrap();
+        let descriptors = usize::try_from(u64::from_le_bytes(*bytes))?;
+        let peak = descriptors + size_of::<(usize, usize)>() + generation::LAUNCH.heap;
+        let set: prepare::Prepared = bitcode::decode(body)?;
+        assert_eq!(set.encode(peak)?, reply);
+        assert!(set.encode(peak - 1).unwrap_err().contains("bake"));
+        let pools = Budgets::new(generation::LAUNCH_TEMPORARY);
+        let mut slot = CartridgeSlot::new(&pools);
+        slot.install(|_| Ok((game.bytes(), None)), None)?;
+        let temporary = pools.usage(Pool::Temporary);
+        assert_eq!((temporary.peak, temporary.live), (peak, 0));
+    }
+    let pools = Budgets::new(generation::LAUNCH_TEMPORARY);
+    let mut player = CartridgeSlot::new(&pools);
+    player.read_rom(game.bytes(), None)?;
+    let old = player.installed().unwrap();
+    let old_ptr = old.source().as_ptr();
+    let views = old.draw_meshes().skip(old.mesh_count());
+    let mut first = None;
+    for (_, mesh, _) in views {
+        let bytes = mesh.images.unwrap().pixels;
+        assert_eq!(bytes, &[255; 4]);
+        let owner = first.get_or_insert(bytes.as_ptr());
+        assert_eq!(bytes.as_ptr(), *owner);
+    }
+    assert!(first.is_some());
 
-    // Only explicit preview runs guest code. The import and local here
+    // A well-formed container with the wrong expected image passes
+    // declaration inspection. Only actual execution can refute its claim.
+    let raw = game.bytes();
+    let word = |at| u32::from_le_bytes(raw[at..][..4].try_into().unwrap()) as usize;
+    let at = 20 + word(8) + word(12);
+    let after = at + 4 + word(at);
+    let mut data = vec![0; game.report().material_bytes];
+    crate::cartridge::codec::decode(&raw[at + 4..after], &mut data).unwrap();
+    let start = data.windows(WHITE.len()).position(|w| w == WHITE).unwrap();
+    let live =
+        || [Pool::Resident, Pool::Temporary, Pool::PlannedGraphics].map(|p| pools.usage(p).live);
+    let baseline = live();
+    for (offset, why) in [(208, "differs from qualification"), (1, "Texture version")] {
+        data[start + offset] ^= 1;
+        let mut changed = raw[..at].to_vec();
+        crate::cartridge::codec::section(&mut changed, &data)?;
+        changed.extend_from_slice(&raw[after..]);
+        // Workshop stages the editable source meshes after Refresh and
+        // Export. Neither path may execute a recipe to build that preview.
+        let package = Packages::default()
+            .read(changed.as_slice(), changed.len())?
+            .unwrap();
+        let preview = Preview::read(&package, generation::LAUNCH_TEMPORARY);
+        if offset == 208 {
+            inspect_mesh(changed.as_slice(), |_| panic!("must remain inert"))?;
+            assert!(preview?.next_asset().is_some());
+        } else {
+            assert!(preview.err().unwrap().to_string().contains(why));
+        }
+        let err = player.read_rom(changed.as_slice(), None).unwrap_err();
+        assert!(err.to_string().contains(why), "{err}");
+        assert_eq!(live(), baseline);
+        assert_eq!(player.installed().unwrap().source().as_ptr(), old_ptr);
+        data[start + offset] ^= 1;
+    }
+    // The two aliases share a single digest. A damaged receipt authorizes neither.
+    let path = project.join("ax.textureproof");
+    let mut bytes = fs::read(&path)?;
+    let (work, peak) = (measured.work, measured.temporary);
+    let fit = |allowance| {
+        catalog
+            .select(project, &config, limits, drop)?
+            .accept(&bytes, allowance)
+    };
+    assert_eq!(fit((work, peak))?.bytes, WHITE);
+    for limit in [(work - 1, peak), (work, peak - 1)] {
+        assert!(fit(limit).err().unwrap().contains("launch allowance"));
+    }
+    bytes[12] ^= 1;
+    fs::write(&path, bytes)?;
+    assert!(build(project).err().unwrap().contains("stale"));
+
+    // Only explicit qualification runs guest code during export preparation. The import and local here
     // shadow host names. Computed member reads stay subject to VM grants.
     fs::write(
         project.join("ink.luau"),
         r#"--@module texture 1
 --@import project helper
 local math = { random = project.read }
-error("not a preview")
-return function(job) buffer[job.op](math.random()) end"#,
+return function(job)
+    local op = "fill"
+    buffer[op](job.layers.base, 0, math.random())
+end"#,
     )?;
     let helper = "--@module texture 1\nreturn {read = function() return 7 end}";
     fs::write(project.join("helper.luau"), helper)?;
-    catalog.verified(project, &config, limits, &proofs(&catalog)?)?;
+    qualify(project, limits)?;
+    build(project)?;
+    let preserved = fs::read(&path)?;
+    fs::write(
+        project.join("helper.luau"),
+        "--@module texture 1\nerror('explicit only')",
+    )?;
+    let message = build(project).err().unwrap();
+    assert!(message.contains("stale") && !message.contains("explicit only"));
+    assert!(
+        qualify(project, limits)
+            .unwrap_err()
+            .contains("explicit only")
+    );
+    assert_eq!(fs::read(&path)?, preserved);
+    // Even a never-taken named Editor call requires an unavailable grant.
+    fs::write(
+        project.join("helper.luau"),
+        "--@module texture 1\nif false then project.list() end\nreturn {read = function() return 7 end}",
+    )?;
+    assert!(
+        qualify(project, limits)
+            .unwrap_err()
+            .contains("Unavailable Texture")
+    );
+    fs::write(project.join("helper.luau"), helper)?;
+    qualify(project, limits)?;
+    assert_eq!(fs::read(&path)?, preserved);
+    build(project)?;
     Ok(())
 }
 
